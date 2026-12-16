@@ -11,31 +11,38 @@
 #include "infrastructure/storage.h"
 #include <commctrl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 
 static bool testMode=false,failSave=false;
 static int closeChoice=IDCANCEL,closePrompts=0,saveCalls=0,failures=0;
 static std::wstring testDataPath;
-bool loadTestData(AppData&,std::wstring&);
-bool saveTestData(const AppData&);
+WorkspaceLoad loadTestData(AppData&);
+WorkspaceSave saveTestData(const AppData&);
 HRESULT WINAPI testTaskDialog(const TASKDIALOGCONFIG*,int*,int*,BOOL*);
 
 // White-box controller coverage; production dependencies use the explicit service seam.
 #include "ui/main_window.cpp"
 
-bool loadTestData(AppData& data,std::wstring& source) {
-    source=testDataPath;
-    if(!testMode&&loadAppDataFromPath(testDataPath,data))return true;
+static ResponseBody testJsonResponse(const std::string& raw) {
+    return ResponseBody(raw, prettyJson(raw));
+}
+
+WorkspaceLoad loadTestData(AppData& data) {
+    if(!testMode&&loadAppDataFromPath(testDataPath,data))return WorkspaceLoad::Loaded;
     auto folder=std::make_unique<ApiFolder>();folder->id="folder";folder->name="交互验证（独立测试数据）";folder->expanded=true;
     auto request=std::make_unique<ApiRequest>();request->id="request";request->name="参数与响应测试";request->url="http://127.0.0.1:8765/test";
     request->query={{true,"name","中文","string","测试参数"},{true,"page","1","number","页码"}};
     auto c=std::make_unique<ApiRequestCase>();c->id="case";c->name="成功用例";c->url=request->url;
-    c->responseSummary="200 OK    12 ms    50 B";c->responseRaw="{\"message\":\"中文\",\"items\":[1,2,3],\"ok\":true}";
-    c->responsePretty=prettyJson(c->responseRaw);request->cases.push_back(std::move(c));folder->requests.push_back(std::move(request));
+    c->responseSummary="200 OK    12 ms    50 B";c->responseBody=testJsonResponse("{\"message\":\"中文\",\"items\":[1,2,3],\"ok\":true}");
+    request->cases.push_back(std::move(c));folder->requests.push_back(std::move(request));
     auto second=std::make_unique<ApiRequest>();second->id="second";second->name="JSON 校验测试";second->method="POST";second->url="http://127.0.0.1:8765/test";second->bodyType="JSON";second->body="{\"ok\":true}";
-    folder->requests.push_back(std::move(second));data.folders.push_back(std::move(folder));return true;
+    folder->requests.push_back(std::move(second));data.folders.push_back(std::move(folder));return WorkspaceLoad::Loaded;
 }
-bool saveTestData(const AppData& data) {++saveCalls;return !failSave&&saveAppDataToPath(data,testDataPath);}
+WorkspaceSave saveTestData(const AppData& data) {
+    ++saveCalls;
+    return !failSave&&saveAppDataToPath(data,testDataPath)?WorkspaceSave::Saved:WorkspaceSave::Failed;
+}
 HRESULT WINAPI testTaskDialog(const TASKDIALOGCONFIG* config,int* button,int* radio,BOOL* verified) {
     if(!testMode)return TaskDialogIndirect(config,button,radio,verified);
     ++closePrompts;*button=closeChoice;return S_OK;
@@ -387,8 +394,9 @@ static LRESULT CALLBACK countSelectionUpdates(HWND h,UINT msg,WPARAM w,LPARAM l,
 
 static void runRequestToolbarTests(ApiRequest* request) {
     SendMessageW(gSaveMore,BM_CLICK,0,0);
-    check(gToolbarList&&SendMessageW(gToolbarList,LB_GETCOUNT,0,0)==1&&gToolbarRows.front().enabled&&
-          gToolbarRows.front().command==IDM_SAVE_CASE,"Save opens a rounded list with the save-case action");
+    check(gToolbarList&&SendMessageW(gToolbarList,LB_GETCOUNT,0,0)==2&&gToolbarRows.front().enabled&&
+          gToolbarRows.front().command==IDM_SAVE_CASE&&gToolbarRows.back().command==IDM_SAVE_ALL,
+          "Save offers separate save-case and explicit Save All actions");
     if(gToolbarList){
         SendMessageW(gToolbarList,LB_SETCURSEL,static_cast<WPARAM>(-1),0);
         int changes=0;SetWindowSubclass(gToolbarList,countSelectionUpdates,52,reinterpret_cast<DWORD_PTR>(&changes));
@@ -574,19 +582,59 @@ static void pressResponseFindEnter(bool previous) {
     if(previous)keys[VK_SHIFT]|=0x80;else keys[VK_SHIFT]&=0x7f;
     SetKeyboardState(keys);SendMessageW(gResponseFindEdit,WM_KEYDOWN,VK_RETURN,0);SetKeyboardState(originalKeys);
 }
+static LRESULT CALLBACK observeResponseWrites(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
+    if(message==WM_SETTEXT)++*reinterpret_cast<int*>(data);
+    return DefSubclassProc(h,message,w,l);
+}
+static void runResponseRefreshTests(const std::shared_ptr<TabState>& tab) {
+    // Exercise the same pending and completion UI transitions without starting a network worker.
+    int writes=0;
+    SetWindowSubclass(gResponseBody,observeResponseWrites,72,(DWORD_PTR)&writes);
+    DWORD start=0,end=0;responseSelection(start,end);
+    POINT scroll{};SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&scroll);
+    const auto position=gResponseFindPosition;
+    const auto status=textOf(gFindStatus);
+    auto viewPreserved=[&]{
+        DWORD a=0,b=0;responseSelection(a,b);
+        POINT now{};SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&now);
+        return writes==0&&a==start&&b==end&&now.x==scroll.x&&now.y==scroll.y&&
+               gResponseFindVisible&&gResponseFindPosition==position&&textOf(gFindStatus)==status;
+    };
+    showPendingRequest(*tab);
+    check(viewPreserved()&&textOf(gSummary).find(L"请求中")==0&&IsWindowEnabled(gCancel),
+          "starting a request keeps the previous response and search viewport intact");
+    cancelCurrent();finish(tab,false,true);
+    check(viewPreserved()&&textOf(gSummary).find(L"已取消")==0,
+          "cancellation updates the status without replacing the selected response");
+    showPendingRequest(*tab);finish(tab,false);
+    check(viewPreserved()&&textOf(gValidation)==L"模拟连接失败"&&textOf(gSummary).find(L"正在显示上次响应")!=wstring::npos,
+          "network errors preserve the response selection, scroll and match count");
+    showPendingRequest(*tab);finish(tab,true,false,500);
+    RemoveWindowSubclass(gResponseBody,observeResponseWrites,72);
+    check(writes==1&&responseText()==L"{\"new\":true}"&&textOf(gFindStatus)==L"未找到"&&textOf(gValidation).empty(),
+          "a new HTTP error response replaces the body once and refreshes the search results");
+}
 static void runLargeResponseFindTests(const std::shared_ptr<TabState>& tab) {
     if(gResponseFindVisible)SendMessageW(gResponseFindClose,BM_CLICK,0,0);
-    const wstring longQuery(300,L'x');tab->rawView=true;tab->responseRaw=toUtf8(L"\""+longQuery+L"\"");tab->responsePretty=tab->responseRaw;showResponsePage();
+    tab->rawView = false;
+    tab->responseBody = ResponseBody("Compact\r\nview", "Compact\r\nview");
+    showResponsePage();
+    check(!gResponseSearch.indexed() && responseText() == L"Compact\rview",
+          "compact response renders in formatted mode without creating a search index");
+    const wstring longQuery(300,L'x');tab->rawView=true;tab->responseBody=ResponseBody(toUtf8(L"\""+longQuery+L"\""));showResponsePage();
     SendMessageW(gResponseBody,EM_SETSEL,1,301);SetFocus(gResponseBody);
     BYTE originalKeys[256]{},ctrlKeys[256]{};GetKeyboardState(originalKeys);for(int i=0;i<256;++i)ctrlKeys[i]=originalKeys[i];ctrlKeys[VK_CONTROL]|=0x80;
     SetKeyboardState(ctrlKeys);SendMessageW(gResponseBody,WM_KEYDOWN,'F',0);SetKeyboardState(originalKeys);
     DWORD start=0,end=0;responseSelection(start,end);
     check(textOf(gResponseFindEdit)==longQuery&&textOf(gFindStatus)==L"1 / 1"&&start==1&&end==301,
           "Ctrl+F seeds and finds an arbitrary long single-line response selection");
+    check(gResponseSearch.indexed(), "first visible search builds an index");
     SendMessageW(gResponseFindClose,BM_CLICK,0,0);
+    check(!gResponseSearch.indexed() && gResponseSearch.matches().empty(),
+          "closing search releases the index and match list");
 
     std::string raw="[";for(int i=0;i<180;++i){if(i)raw+=",";raw+="\"scroll-hit\"";}raw+="]";
-    tab->rawView=false;tab->responseRaw=raw;tab->responsePretty=prettyJson(raw);showResponsePage();const auto rendered=responseText();
+    tab->rawView=false;tab->responseBody=testJsonResponse(raw);showResponsePage();const auto rendered=responseText();
     const size_t first=rendered.find(L"scroll-hit"),last=rendered.rfind(L"scroll-hit"),previous=rendered.rfind(L"scroll-hit",last-1);
     SetFocus(gResponseFind);SendMessageW(gResponseFind,BM_CLICK,0,0);SetFocus(gResponseFindEdit);setText(gResponseFindEdit,L"scroll-hit");responseSelection(start,end);
     check(textOf(gFindStatus)==L"1 / 180"&&start==first&&end==first+10,"long response search counts every match while selecting the first");
@@ -612,7 +660,7 @@ static void runLargeResponseFindTests(const std::shared_ptr<TabState>& tab) {
     tab->selectionStart=tab->selectionEnd=0;tab->responseScroll={};tab->firstVisibleLine=tab->horizontalScroll=0;
 
     raw="raw-hit\n";for(int i=0;i<180;++i)raw+=std::string(600,'x')+"\n";raw+="raw-hit tail-only";
-    tab->rawView=true;tab->responseRaw=raw;tab->responsePretty=raw;showResponsePage();
+    tab->rawView=true;tab->responseBody=ResponseBody(raw);showResponsePage();
     const auto rawRendered=responseText();const size_t rawLast=rawRendered.rfind(L"raw-hit"),tail=rawRendered.find(L"tail-only");
     SetFocus(gResponseFind);SendMessageW(gResponseFind,BM_CLICK,0,0);SetFocus(gResponseFindEdit);
     check(!responseMatchIsVisible(tail,9),"the unique raw response match starts below the viewport beyond 64K characters");
@@ -622,10 +670,11 @@ static void runLargeResponseFindTests(const std::shared_ptr<TabState>& tab) {
     check(responseMatchIsVisible(0,7),"changing a query scrolls from the bottom back to its first result");
     SetFocus(gResponseFindNext);SendMessageW(gResponseFindNext,BM_CLICK,0,0);SendMessageW(gResponseBody,WM_PAINT,0,0);
     check(responseMatchIsVisible(rawLast,7)&&GetFocus()==gResponseFindNext,"the next button reveals a distant match without taking keyboard focus");
+    runResponseRefreshTests(tab);
     SendMessageW(gResponseFindClose,BM_CLICK,0,0);
     tab->selectionStart=tab->selectionEnd=0;tab->responseScroll={};tab->firstVisibleLine=tab->horizontalScroll=0;
 
-    tab->responseRaw="raw-hit "+std::string(600,'x')+" raw-hit tail-only";tab->responsePretty=tab->responseRaw;showResponsePage();
+    tab->responseBody=ResponseBody("raw-hit "+std::string(600,'x')+" raw-hit tail-only");showResponsePage();
     const auto wideRendered=responseText();const size_t wideLast=wideRendered.rfind(L"raw-hit"),wideTail=wideRendered.find(L"tail-only");
     SetFocus(gResponseFind);SendMessageW(gResponseFind,BM_CLICK,0,0);SetFocus(gResponseFindEdit);setText(gResponseFindEdit,L"raw-hit");
     check(!responseMatchIsVisible(wideLast,7),"a long raw line has a match outside the horizontal viewport");
@@ -635,11 +684,22 @@ static void runLargeResponseFindTests(const std::shared_ptr<TabState>& tab) {
     check(responseMatchIsVisible(0,7),"previous search scrolls a long raw line back to its first match");
     setText(gResponseFindEdit,L"tail-only");SendMessageW(gResponseBody,WM_PAINT,0,0);
     check(responseMatchIsVisible(wideTail,9),"typing a query horizontally reveals its offscreen first result");
+    tab->responseBody = ResponseBody(std::string(1024, 'x'));
+    showResponsePage();
+    setText(gResponseFindEdit, L"xx");
+    pressResponseFindEnter(false);
+    const auto before = responseFormatAt(0), active = responseFormatAt(2), after = responseFormatAt(4);
+    check(textOf(gFindStatus) == L"2 / 512" && !hasAutomaticBackground(before) &&
+          !hasAutomaticBackground(active) && before.crBackColor == after.crBackColor &&
+          before.crBackColor != active.crBackColor,
+          "adjacent dense hits are painted as runs split at the active match");
     SendMessageW(gResponseFindClose,BM_CLICK,0,0);
+    check(hasAutomaticBackground(responseFormatAt(0)) && hasAutomaticBackground(responseFormatAt(4)),
+          "closing a dense search clears both sides of the active range");
     tab->selectionStart=tab->selectionEnd=0;tab->responseScroll={};tab->firstVisibleLine=tab->horizontalScroll=0;
 }
 static void runResponseFindTests(const std::shared_ptr<TabState>& tab,ApiRequest* request,ApiRequestCase* requestCase,ApiRequest* otherRequest) {
-    tab->rawView=false;tab->responseRaw="{\"match\":\"match\",\"other\":\"match\"}";tab->responsePretty=prettyJson(tab->responseRaw);showResponsePage();
+    tab->rawView=false;tab->responseBody=testJsonResponse("{\"match\":\"match\",\"other\":\"match\"}");showResponsePage();
     const auto rendered=responseText();
     const size_t first=rendered.find(L"match"),second=rendered.find(L"match",first+1),third=rendered.find(L"match",second+1),other=rendered.find(L"other");
     check(first!=wstring::npos&&second!=wstring::npos&&third!=wstring::npos&&rendered.find(L"match",third+1)==wstring::npos,"response-search fixture has three hand-checked matches");
@@ -765,6 +825,24 @@ static void runSidebarSearchTests() {
     wchar_t label[128]{};TVITEMW info{};info.hItem=secondItem;info.mask=TVIF_TEXT;info.pszText=label;info.cchTextMax=128;
     TreeView_GetItem(gTree,&info);
     check(wstring(label)==L"POST Billing upload  /refund","duplicate hits expose method and path without query values");
+    duplicatePtr->url = "https://example.invalid/new-refund?hidden=1";
+    gSidebar.markEdited(duplicatePtr);
+    refreshSidebar();
+    TreeView_GetItem(gTree, &info);
+    check(findTreeRequest(duplicatePtr) == secondItem && findTreeRequest(requestPtr) == requestItem &&
+          wstring(label) == L"POST Billing upload  /new-refund",
+          "a matching URL change refreshes only its search hint, keeping row handles");
+    duplicatePtr->name = "Other title";
+    refreshRenamedNode(duplicatePtr);
+    info.hItem = requestItem;
+    TreeView_GetItem(gTree, &info);
+    check(!findTreeRequest(duplicatePtr) && wstring(label) == L"GET Billing upload",
+          "renaming a duplicate removes its row and the surviving request's obsolete path");
+    duplicatePtr->name = requestPtr->name;
+    refreshRenamedNode(duplicatePtr);
+    secondItem = findTreeRequest(duplicatePtr);
+    check(secondItem && TreeView_GetNextSibling(gTree, requestItem) == secondItem,
+          "renaming a hidden request back inserts it at its original sibling position");
     auto previous=selectedTab();SetFocus(gSearch);
     SendMessageW(gSearch,WM_KEYDOWN,VK_DOWN,0);SendMessageW(gSearch,WM_KEYDOWN,VK_DOWN,0);
     check(TreeView_GetSelection(gTree)==secondItem&&selectedTab()==previous,"arrow keys highlight hits without opening them");
@@ -783,6 +861,12 @@ static void runSidebarSearchTests() {
     check((GetWindowLongPtrW(gClearSearch,GWL_STYLE)&WS_VISIBLE)&&
           (GetWindowLongPtrW(gSearchEmpty,GWL_STYLE)&WS_VISIBLE)&&!TreeView_GetCount(gTree),
           "an unmatched filter shows an empty message and a clear button");
+    const auto tabs = gTabs.size();
+    SendMessageW(gWindow, WM_COMMAND, IDM_REQUEST_OPEN, 0);
+    SendMessageW(gWindow, WM_COMMAND, IDM_REQUEST_DUPLICATE, 0);
+    SendMessageW(gWindow, WM_COMMAND, IDM_CASE_DELETE, 0);
+    check(!gTreeSelection && gTabs.size() == tabs && nestedPtr->requests.size() == 2,
+          "stale popup commands after a filter change cannot target another node");
     SendMessageW(gClearSearch,BM_CLICK,0,0);
     check(textOf(gSearch).empty()&&!(GetWindowLongPtrW(gClearSearch,GWL_STYLE)&WS_VISIBLE)&&
           (GetWindowLongPtrW(gTree,GWL_STYLE)&WS_VISIBLE),"clear restores the sidebar tree");
@@ -876,7 +960,32 @@ static void checkFlatEditorBorder(HWND editor) {
           "code editor reserves a single pixel for its custom border without a native inset edge");
     SelectObject(buffer,previous);DeleteObject(bitmap);DeleteDC(buffer);ReleaseDC(editor,screen);
 }
+static LRESULT CALLBACK countBodyReads(HWND h, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    if (message == WM_GETTEXT || message == EM_GETTEXTEX) ++*reinterpret_cast<int*>(data);
+    return DefSubclassProc(h, message, w, l);
+}
+
+static void testEditorJson() {
+    const string source=R"({"x":[1.230e+4,{},[]],"x":{"a":"\u540C\/b"}})";
+    string expanded, compact;
+    check(formatJsonForEditor(source,false,expanded).empty() && expanded.find("\r\n")!=string::npos &&
+          formatJsonForEditor(expanded,true,compact).empty() &&
+          compact==R"({"x":[1.230e+4,{},[]],"x":{"a":"同/b"}})",
+          "editor JSON preserves duplicate keys, numeric spelling and nested containers");
+    check(!isValidJson(R"([1,])") && !isValidJson(R"({"a":{},"b":[1,2})") &&
+          !isValidJson(R"({"a":[1],})") && !isValidJson(R"([true] false)") &&
+          !isValidJson(R"([{"a":false} null])") && !isValidJson(R"({"a" 1})"),
+          "syntax-only JSON validation rejects trailing commas, wrong delimiters and missing separators");
+    const string deep=string(4096,'[')+"1"+string(4096,']');
+    check(isValidJson(deep) && !formatJsonForEditor(deep,false,expanded).empty() && expanded.empty() &&
+          formatJsonForEditor(deep,true,compact).empty() && compact==deep,
+          "deep JSON validates without recursion and oversized indentation never yields partial text");
+    check(!validateJsonBody(string(JsonExpandedByteLimit+1,' '),JsonCheck::Compress).empty(),
+          "compressing editor text has a bounded input size");
+}
+
 static void runBodyEditorTests(ApiRequest* request,ApiRequest* second) {
+    testEditorJson();
     const auto original=RequestContent::from(*second);const UINT originalDpi=gDpi;
     RECT originalWindow{};GetWindowRect(gWindow,&originalWindow);
     openRequest(second);selectedTab()->editorPage=2;
@@ -912,13 +1021,25 @@ static void runBodyEditorTests(ApiRequest* request,ApiRequest* second) {
     formatCurrentJson(false);check(textOf(gBody).find(L'\n')!=wstring::npos,"request JSON still formats as editable multiline text");
     SendMessageW(gBody,EM_UNDO,0,0);updateBodyAppearance();
     check(textOf(gBody)==compact,"formatting JSON is one undoable text edit");
+    setText(gBody,L"{");
+    formatCurrentJson(false);
+    const auto deep = wstring(4096, L'[') + L"1" + wstring(4096, L']');
+    setText(gBody,deep);
+    formatCurrentJson(false);
+    SendMessageW(gWindow, WM_TIMER, JSON_RECHECK_TIMER, 0);
+    check(!selectedTab()->jsonRecheckPending && textOf(gValidation).find(L"8 MB") != wstring::npos &&
+          textOf(gBody) == deep, "a pending syntax timer cannot clear an explicit expansion limit error");
     setText(gBody,L"{\r\n  \"中文\": tru");SendMessageW(gWindow,WM_TIMER,BODY_STYLE_TIMER,0);
     check(second->body==toUtf8(textOf(gBody)),"incomplete Unicode JSON remains editable and synchronized");
+    const auto preComposition=second->body;
     gBodyImeComposing=true;SendMessageW(gBody,EM_SETSEL,(WPARAM)-1,-1);SendMessageW(gBody,EM_REPLACESEL,TRUE,(LPARAM)L"e");
+    SendMessageW(gWindow,WM_TIMER,DIRTY_TIMER,0);
+    check(second->body==preComposition && selectedTab()->bodyPending,"idle checks defer reading the IME composition");
     SendMessageW(gBody,EM_EXGETSEL,0,(LPARAM)&before);updateBodyAppearance();SendMessageW(gBody,EM_EXGETSEL,0,(LPARAM)&after);
     check(gBodyImeComposing&&before.cpMin==after.cpMin&&before.cpMax==after.cpMax,"body styling waits until IME composition finishes");
     SendMessageW(gBody,WM_IME_ENDCOMPOSITION,0,0);SendMessageW(gWindow,WM_TIMER,BODY_STYLE_TIMER,0);
-    check(!gBodyImeComposing,"body styling resumes after IME composition");
+    check(!gBodyImeComposing && !selectedTab()->bodyPending && second->body==toUtf8(textOf(gBody)),
+          "body synchronization and styling resume after IME composition");
 
     SendMessageW(gBodyType,CB_SETCURSEL,4,0);SendMessageW(gWindow,WM_COMMAND,MAKEWPARAM(IDC_BODY_TYPE,CBN_SELCHANGE),(LPARAM)gBodyType);
     auto rawFormat=formatAt(L"中文");check(rawFormat.crTextColor==COLOR_PRIMARY&&!(rawFormat.dwEffects&CFE_BOLD),"Raw body mode clears JSON syntax coloring");
@@ -929,11 +1050,44 @@ static void runBodyEditorTests(ApiRequest* request,ApiRequest* second) {
     const wstring large(2*1024*1024+16,L'x');setText(gBody,large);updateBodyAppearance();
     check(textOf(gBody)==large&&SendMessageW(gBody,EM_GETLIMITTEXT,0,0)==2*1024*1024,
           "loading an existing large body preserves all text and restores the interactive input limit");
-    const wstring payload(2*1024*1024-16,L'x');setText(gBody,L"{\"payload\":\""+payload+L"\"}");
+    int reads = 0;
+    const auto originalUrl = textOf(gUrl);
+    SetWindowSubclass(gBody, countBodyReads, 91, (DWORD_PTR)&reads);
+    setText(gUrl, L"http://127.0.0.1/big?item=1");
+    SendMessageW(gWindow, WM_TIMER, DIRTY_TIMER, 0);
+    RemoveWindowSubclass(gBody, countBodyReads, 91);
+    check(!reads && second->body == toUtf8(large) && second->url == "http://127.0.0.1/big" &&
+          second->query.size() == 1 && second->query[0].value == "1",
+          "URL changes update query fields without re-reading a 2 MiB body");
+    setText(gUrl, originalUrl);
+    const wstring payload(2*1024*1024-16,L'x');
+    setText(gBody,payload);
+    SendMessageW(gWindow,WM_TIMER,DIRTY_TIMER,0);
+    reads=0;
+    SetWindowSubclass(gBody,countBodyReads,91,(DWORD_PTR)&reads);
+    SendMessageW(gBody,EM_SETSEL,payload.size(),payload.size());
+    for(int i=0;i<4;++i)SendMessageW(gBody,EM_REPLACESEL,TRUE,(LPARAM)L"y");
+    check(!reads && selectedTab()->bodyPending && tabDirty(*selectedTab()) && second->body.size()==payload.size(),
+          "typing in a 2 MiB body marks a draft without reading the entire editor on each keystroke");
+    SendMessageW(gWindow,WM_TIMER,DIRTY_TIMER,0);
+    SendMessageW(gWindow,WM_TIMER,DIRTY_TIMER,0);
+    RemoveWindowSubclass(gBody,countBodyReads,91);
+    check(reads==1 && !selectedTab()->bodyPending && second->body==toUtf8(payload+L"yyyy"),
+          "idle synchronization reads the edited body exactly once");
+    setText(gBody,L"latest draft");
+    check(snapshotCurrent().body=="latest draft" && !selectedTab()->bodyPending,
+          "immediate send and save-as-case snapshots include the most recent edit");
+    setText(gBody,L"{\"payload\":\""+payload+L"\"}");
     const wstring largeCompact=textOf(gBody);formatCurrentJson(false);
     check(textOf(gBody)==L"{\r\n  \"payload\": \""+payload+L"\"\r\n}"&&SendMessageW(gBody,EM_GETLIMITTEXT,0,0)==2*1024*1024,
           "formatting near the input limit keeps the complete expanded JSON body");
     SendMessageW(gBody,EM_UNDO,0,0);check(textOf(gBody)==largeCompact,"large JSON formatting remains undoable without truncation");
+    formatCurrentJson(false);
+    check(!validateJsonBody(second->body,JsonCheck::Send).empty(),"expanded JSON still respects the 2 MiB send limit");
+    formatCurrentJson(true);
+    check(textOf(gBody)==largeCompact && second->body==toUtf8(largeCompact) && selectedTab()->validation.empty() &&
+          validateJsonBody(second->body,JsonCheck::Send).empty() && SendMessageW(gBody,EM_GETLIMITTEXT,0,0)==2*1024*1024,
+          "an expanded body over 2 MiB can be compressed and sent again without truncation");
     setText(gBody,raw);
     for(UINT dpi:{96u,144u,192u}){
         RECT proposed{0,0,MulDiv(1100,(int)dpi,96),MulDiv(760,(int)dpi,96)};
@@ -947,7 +1101,114 @@ static void runBodyEditorTests(ApiRequest* request,ApiRequest* second) {
     original.apply(*second);loadEditor();gDpi=originalDpi;SendMessageW(gWindow,WM_DPICHANGED,MAKEWPARAM(originalDpi,originalDpi),(LPARAM)&originalWindow);
     openRequest(request);
 }
+static void testImportPreparation() {
+    std::atomic<bool> cancel{false};
+    HttpResult result;
+    result.transportSuccess = true;
+    result.statusCode = 200;
+    result.finalUrl = "https://redirected.test/swagger/doc.json";
+    result.rawBody = R"({"openapi":"3.0.1","paths":{"/items":{"get":{}}}})";
+    ImportDownload success;
+    success.prepare(result, "https://original.test/api.json", cancel);
+    check(success.error.empty() && success.plan.requests.size() == 1 &&
+          success.plan.requests.front().url == "https://redirected.test/items",
+          "worker prepares imports relative to the final URL without a target folder");
+    ApiFolder target;
+    SaveSelection imported;
+    const auto added = applyOpenApiImport(target, success.plan, false, &imported.requests);
+    check(added.added == 1 && imported.requests.size() == 1 &&
+          imported.requests.count(target.requests.front()->id), "import includes the new request in the transaction");
+    imported.requests.clear();
+    const auto skipped = applyOpenApiImport(target, success.plan, false, &imported.requests);
+    check(skipped.skipped == 1 && imported.requests.empty(), "skipped conflicts leave drafts out of the transaction");
+    const auto overwritten = applyOpenApiImport(target, success.plan, true, &imported.requests);
+    check(overwritten.overwritten == 1 && imported.requests.size() == 1 && imported.requests.count(target.requests.front()->id),
+          "confirmed import overwrite saves the corresponding request");
+    result.truncated = true;
+    ImportDownload tooLarge;
+    tooLarge.prepare(result, {}, cancel);
+    check(!tooLarge.error.empty() && tooLarge.plan.requests.empty(), "worker rejects truncated documents");
+    result.statusCode = 404;
+    ImportDownload missing;
+    missing.prepare(result, {}, cancel);
+    check(missing.error.find(L"404") != wstring::npos && missing.plan.requests.empty(),
+          "worker rejects unsuccessful HTTP responses before parsing");
+    cancel = true;
+    ImportDownload stopped;
+    stopped.prepare(result, {}, cancel);
+    check(stopped.cancelled && stopped.error.empty() && stopped.plan.requests.empty(),
+          "cancellation takes precedence over a late HTTP error");
+}
+
+static void testScopedSaving(ApiRequest* request, ApiRequest* second, ApiRequestCase* item) {
+    const auto original = gSavedContent;
+    const auto previousSave = gServices.saveChanges;
+    const int previousChoice = closeChoice;
+    std::vector<string> requests, cases;
+    bool reject = false;
+    gServices.saveChanges = [&](const AppData&, const SaveDelta& delta) {
+        requests.clear();
+        cases.clear();
+        for (const auto* row : delta.requests) requests.push_back(row->id);
+        for (const auto& change : delta.cases) cases.push_back(change.row->id);
+        return reject ? WorkspaceSave::Failed : WorkspaceSave::Saved;
+    };
+    openRequest(request);
+    const auto firstTab = selectedTab();
+    setText(gUrl, L"https://example.test/first");
+    openRequest(request, item);
+    const auto caseTab = selectedTab();
+    setText(gUrl, L"https://example.test/case");
+    setText(gBody, L"pending case body");
+    openRequest(second);
+    check(caseTab->caseSnapshot->body == "pending case body" && !caseTab->bodyPending,
+          "switching away flushes the current case without copying it into the next request");
+    setText(gUrl, L"https://example.test/second");
+    setText(gBody, LR"({"lastEdit":true})");
+    SendMessageW(gSave, BM_CLICK, 0, 0);
+    check(gSavedContent.requests.at(second->id).body == R"({"lastEdit":true})" && !selectedTab()->bodyPending,
+          "saving immediately after editing flushes the last body change before planning the transaction");
+    check(requests == std::vector<string>{second->id} && cases.empty() && !tabDirty(*selectedTab()) &&
+          firstTab->displayedDirty && caseTab->displayedDirty && workspaceDirty() &&
+          original.requests.at(request->id) == gSavedContent.requests.at(request->id) &&
+          original.cases.at(item->id).matches(*item), "Save commits only the active request and keeps both sibling drafts");
+    openRequest(request, item);
+    reject = true;
+    setText(gBody, L"retry case body");
+    check(!saveNow() && original.cases.at(item->id).matches(*item) && tabDirty(*caseTab) &&
+          caseTab->caseSnapshot->url == "https://example.test/case" && caseTab->caseSnapshot->body=="retry case body",
+          "failed case transaction leaves the original model and draft intact");
+    reject = false;
+    check(saveNow() && requests.empty() && cases == std::vector<string>{item->id} &&
+          item->url == "https://example.test/case" && item->body=="retry case body" && !tabDirty(*caseTab) && tabDirty(*firstTab),
+          "retrying a case leaves its parent request dirty");
+
+    openRequest(second);
+    setText(gUrl, L"https://example.test/another");
+    closeChoice = IDYES;
+    closeTab(0);
+    check(requests == std::vector<string>{request->id} && cases.empty() &&
+          selectedTab()->request == second && tabDirty(*selectedTab()) && gTabs.size() == 2,
+          "saving an inactive tab on close does not commit the selected tab");
+    openRequest(request, item);
+    setText(gUrl, L"https://example.test/another-case");
+    SendMessageW(gWindow, WM_COMMAND, IDM_SAVE_ALL, 0);
+    check(requests == std::vector<string>{second->id} && cases == std::vector<string>{item->id} &&
+          !workspaceDirty(), "explicit Save All submits all pending tabs");
+
+    // Restore the shared fixture without touching the legacy JSON test file.
+    closeTabRange(gSelectedTab, IDM_TAB_CLOSE_ALL);
+    original.requests.at(request->id).apply(*request);
+    original.requests.at(second->id).apply(*second);
+    original.cases.at(item->id).apply(*item);
+    gSavedContent = original;
+    gServices.saveChanges = previousSave;
+    closeChoice = previousChoice;
+    updateDirtyStatus();
+}
+
 static void runControllerTests() {
+    testImportPreparation();
     auto request=gData.folders[0]->requests[0].get();auto second=gData.folders[0]->requests[1].get();auto c=request->cases[0].get();
     check(!workspaceDirty(),"fixture starts clean");
     runSidebarSearchTests();
@@ -973,7 +1234,50 @@ static void runControllerTests() {
     editListCell(0,2,true);navigateEntry(false);check(gEditColumn==3,"Tab reaches type dropdown");navigateEntry(false);check(gEditColumn==4,"Tab leaves type dropdown for description");
     navigateEntry(false);check(gEditRow==1&&gEditColumn==1,"Tab continues onto the next row");navigateEntry(true);check(gEditRow==0&&gEditColumn==4,"Shift+Tab crosses rows backwards");commitCellEditor();
     openRequest(second);openRequest(request);check(request->query[0].key=="changed","switching tabs preserves committed edits");
+    TreeRedrawProbe saveProbe;
+    SetWindowSubclass(gTree, observeTreeRedraw, 93, (DWORD_PTR)&saveProbe);
     check(saveNow()&&!workspaceDirty(),"save all advances the baseline");
+    check(saveProbe.resets == 0 && findTreeRequest(request),
+          "saving editor fields keeps the unfiltered sidebar intact");
+    const auto priorUrl = textOf(gUrl);
+    setText(gUrl, L"http://127.0.0.1/only-for-save-search");
+    setText(gSearch, L"only-for-save-search");
+    rebuildTree();
+    check(findTreeRequest(request) != nullptr, "edited URL matches active search");
+    const auto filteredItem = findTreeRequest(request);
+    saveProbe = {};
+    check(saveNow() && saveNow() && !saveProbe.resets && findTreeRequest(request) == filteredItem,
+          "saving a visible draft twice preserves the existing filtered tree");
+    setText(gUrl, priorUrl);
+    saveProbe = {};
+    check(saveNow() && saveProbe.resets == 0 && !findTreeRequest(request),
+          "a URL leaving the filter hides the row without resetting the tree");
+    setText(gSearch, L"test");
+    SendMessageW(gWindow, WM_COMMAND, MAKEWPARAM(IDC_SEARCH, EN_CHANGE), (LPARAM)gSearch);
+    setText(gSearch, L"127.0.0.1");
+    SendMessageW(gWindow, WM_COMMAND, MAKEWPARAM(IDC_SEARCH, EN_CHANGE), (LPARAM)gSearch);
+    check(!saveProbe.resets && gRenderedSearch == L"only-for-save-search",
+          "typing multiple search terms defers tree refresh");
+    SendMessageW(gWindow, WM_TIMER, SIDEBAR_SEARCH_TIMER, 0);
+    SendMessageW(gWindow, WM_TIMER, SIDEBAR_SEARCH_TIMER, 0);
+    check(saveProbe.resets == 1 && gRenderedSearch == L"127.0.0.1" && findTreeRequest(request),
+          "sidebar debounce renders only the most recent query once");
+    setText(gSearch, L"new-draft-filter");
+    SendMessageW(gSearch, WM_KEYDOWN, VK_DOWN, 0);
+    check(gRenderedSearch == L"new-draft-filter" && !findTreeRequest(request),
+          "keyboard navigation flushes a pending filter before selecting a result");
+    setText(gUrl, L"http://127.0.0.1/new-draft-filter");
+    saveProbe = {};
+    check(saveNow() && !saveProbe.resets && findTreeRequest(request),
+          "saving a newly matching URL reveals its previously hidden ancestors");
+    setText(gUrl, priorUrl);
+    check(saveNow() && !findTreeRequest(request), "filter hides a reverted URL");
+    setText(gSearch, L"");
+    rebuildTree();
+    saveProbe = {};
+    check(saveNow(false, TreeUpdate::Rebuild) && saveProbe.resets == 1 && findTreeRequest(request),
+          "structural changes refresh the sidebar exactly once");
+    RemoveWindowSubclass(gTree, observeTreeRedraw, 93);
     openRequest(request,c);setText(gUrl,L"http://127.0.0.1/case-only");
     check(tabDirty(*selectedTab()),"case URL edits are tracked before switching tabs");
     check(saveNow()&&c->url=="http://127.0.0.1/case-only"&&request->url!=c->url&&c->id=="case","save updates existing case without changing its parent or identity");
@@ -989,7 +1293,7 @@ static void runControllerTests() {
 
     auto tab=selectedTab();
     check(gRichEditModule!=nullptr,"response Rich Edit is available");
-    tab->responseRaw=R"({"first":1,"user_name":"hello-order-001 中文 \"引号\"","ok":true,"empty":null})";tab->responsePretty=prettyJson(tab->responseRaw);showResponsePage();
+    tab->responseBody=testJsonResponse(R"({"first":1,"user_name":"hello-order-001 中文 \"引号\"","ok":true,"empty":null})");showResponsePage();
     auto rendered=responseText();auto key=rendered.find(L"user_name");
     SendMessageW(gResponseBody,EM_SETSEL,(WPARAM)key,(LPARAM)(key+9));
     CHARFORMAT2W keyFormat{};keyFormat.cbSize=sizeof(keyFormat);SendMessageW(gResponseBody,EM_GETCHARFORMAT,SCF_SELECTION,(LPARAM)&keyFormat);
@@ -1015,17 +1319,17 @@ static void runControllerTests() {
         SendMessageW(gResponseBody,EM_GETSELTEXT,0,(LPARAM)selected);
         check(selected==expectedValue,"selected Rich Edit text includes punctuation, spaces, Chinese and escaped quotes");
     }
-    tab->rawView=true;showResponsePage();check(responseText()==toWide(tab->responseRaw),"raw view preserves the original JSON text");
+    tab->rawView=true;showResponsePage();check(responseText()==toWide(tab->responseBody.raw()),"raw view preserves the original JSON text");
     SendMessageW(gResponseBody,EM_POSFROMCHAR,(WPARAM)&hit,(LPARAM)(responseText().find(L"hello")+2));
     SendMessageW(gResponseBody,WM_LBUTTONDBLCLK,MK_LBUTTON,MAKELPARAM(hit.x+1,hit.y+2));responseSelection(start,end);
     check(responseText().substr(start,end-start)==L"hello","raw view keeps word selection");
     SendMessageW(gResponseBody,EM_SETSEL,0,-1);CHARFORMAT2W rawFormat{};rawFormat.cbSize=sizeof(rawFormat);SendMessageW(gResponseBody,EM_GETCHARFORMAT,SCF_SELECTION,(LPARAM)&rawFormat);
     check((rawFormat.dwMask&CFM_COLOR)&&rawFormat.crTextColor==COLOR_PRIMARY&&!(rawFormat.dwEffects&CFE_BOLD),"raw view clears syntax formatting");
     tab->rawView=false;showResponsePage();
-    setText(gUrl,L"not-a-url");const auto oldBody=tab->responseRaw;sendCurrent();
-    check(!tab->sending&&tab->responseRaw==oldBody&&!tab->validation.empty(),"invalid URL is rejected without removing the last response");
+    setText(gUrl,L"not-a-url");const auto oldBody=tab->responseBody.raw();sendCurrent();
+    check(!tab->sending&&tab->responseBody.raw()==oldBody&&!tab->validation.empty(),"invalid URL is rejected without removing the last response");
     setText(gUrl,L"http://127.0.0.1/test");tab->caseSnapshot->bodyType="JSON";tab->editorPage=2;loadEditor();setText(gBody,L"{");sendCurrent();
-    check(!tab->sending&&tab->responseRaw==oldBody&&gEditorPage==2,"invalid JSON is rejected before transport and preserves response");
+    check(!tab->sending&&tab->responseBody.raw()==oldBody&&gEditorPage==2,"invalid JSON is rejected before transport and preserves response");
     setText(gBody,L"{\r\n\"中文😀\": ?}");sendCurrent();
     wchar_t selectedError[8]{};
     SendMessageW(gBody,EM_GETSELTEXT,0,(LPARAM)selectedError);
@@ -1054,13 +1358,12 @@ static void runControllerTests() {
     gImporting=true;gImportFolderId="folder";gImportCancel=false;
     SendMessageW(gWindow,WM_COMMAND,IDM_CANCEL_IMPORT,0);
     auto cancelledImport=new ImportDownload();cancelledImport->targetId="folder";
-    cancelledImport->result.transportSuccess=true;
     SendMessageW(gWindow,WM_IMPORT_DONE,(WPARAM)cancelledImport,0);
     check(gImportCancel&&!gImporting&&gImportFolderId.empty(),"cancelled import drops even a completed download and clears folder status");
     setText(gBody,L"{}");finish(tab,false,true);
-    check(tab->summary.find(L"已取消")==0&&tab->responseRaw==oldBody&&tab->oldResponse,"cancelled requests retain explicitly labelled previous response");
-    finish(tab,false);check(tab->summary.find(L"网络错误")==0&&tab->responseRaw==oldBody,"network failures preserve previous response");
-    finish(tab,true,false,500);check(tab->responseRaw=="{\"new\":true}"&&tab->statusCode==500&&!tab->oldResponse&&responseToolbarText(textOf(gSummary))==L"500 Test · 耗时 42 ms","HTTP 500 replaces response normally and the toolbar shows status and duration");
+    check(tab->summary.find(L"已取消")==0&&tab->responseBody.raw()==oldBody&&tab->oldResponse,"cancelled requests retain explicitly labelled previous response");
+    finish(tab,false);check(tab->summary.find(L"网络错误")==0&&tab->responseBody.raw()==oldBody,"network failures preserve previous response");
+    finish(tab,true,false,500);check(tab->responseBody.raw()=="{\"new\":true}"&&tab->statusCode==500&&!tab->oldResponse&&responseToolbarText(textOf(gSummary))==L"500 Test · 耗时 42 ms","HTTP 500 replaces response normally and the toolbar shows status and duration");
     runLargeResponseFindTests(tab);runResponseFindTests(tab,request,c,second);
     tab->rawView=true;captureView();showResponsePage();
     openRequest(second);finish(tab,true,false,201);check(textOf(gUrl)==toWide(second->url),"background completion does not replace the selected request editor");
@@ -1081,6 +1384,7 @@ static void runControllerTests() {
     int prompts=closePrompts;count=gTabs.size();closeChoice=IDCANCEL;closeTabRange(gSelectedTab,IDM_TAB_CLOSE_ALL);
     check(closePrompts==prompts+1&&gTabs.size()==count,"batch close asks once and cancels atomically");
     closeChoice=IDNO;closeTabRange(gSelectedTab,IDM_TAB_CLOSE_ALL);check(gTabs.empty()&&!workspaceDirty(),"batch discard restores all target drafts");
+    testScopedSaving(request, second, c);
     RECT saveBounds=boundsInWindow(gSave),emptyClient{};GetClientRect(gWindow,&emptyClient);
     check(IsWindowEnabled(gSave)&&(GetWindowLongPtrW(gSave,GWL_STYLE)&WS_VISIBLE)&&(GetWindowLongPtrW(gSave,GWL_STYLE)&WS_TABSTOP)&&
           saveBounds.left>=0&&saveBounds.top>=0&&saveBounds.right<=emptyClient.right&&saveBounds.bottom<=emptyClient.bottom&&
@@ -1099,22 +1403,83 @@ static void runControllerTests() {
     closeChoice=IDYES;failSave=true;SendMessageW(gWindow,WM_CLOSE,0,0);check(IsWindow(gWindow)&&workspaceDirty(),"failed exit save keeps the window open");failSave=false;
     closeChoice=IDNO;SendMessageW(gWindow,WM_CLOSE,0,0);check(!IsWindow(gWindow),"explicit discard exits");
 }
-int main(int argc,char**) {
+static void testWorkspaceWindow(const string& mode, HWND window) {
+    check(!workspaceReady()&&!IsWindowEnabled(gSave)&&!IsWindowEnabled(gAddFolder)&&
+          !IsWindowEnabled(gEnvironment)&&!IsWindowEnabled(gEnvironmentMenu)&&
+          textOf(gUrl).empty()&&!saveNow()&&saveCalls==0,
+          "a failed startup protects the workspace from edits and explicit saves");
+    if(mode=="--locked"){
+        SendMessageW(window,WM_CLOSE,0,0);
+        AppData disk;
+        check(!IsWindow(window)&&!saveCalls&&!closePrompts&&loadAppDataFromPath(testDataPath,disk)&&
+              disk.folders.front()->requests.size()==2,"clean exit after an unreadable startup never writes the default catalog");
+        return;
+    }
+    const bool recover=mode=="--recover";
+    closeChoice=recover?IDYES:IDCANCEL;
+    SendMessageW(gEmptyNewRequest,BM_CLICK,0,0);
+    check(workspaceReady()&&IsWindowEnabled(gSave)&&IsWindowEnabled(gEnvironment)&&
+          selectedTab()&&selectedTab()->request->id=="request"&&
+          closePrompts==(recover?1:0),"retry or confirmed recovery reloads requests and re-enables normal editing");
+    if(!workspaceReady()||!selectedTab())return;
+    WorkspaceStore other(testDataPath);
+    AppData updated;
+    check(other.load(updated)==WorkspaceLoad::Loaded,"second instance loads the shared fixture");
+    if(updated.folders.empty())return;
+    updated.folders.front()->name="Changed elsewhere";
+    check(other.save(updated)==WorkspaceSave::Saved,"second instance saves the newer version");
+    if(recover){
+        closeChoice=IDCANCEL;
+        setText(gUrl,L"https://example.test/edited");
+        check(!saveNow()&&gSaveFailed&&workspaceDirty()&&textOf(gUrl)==L"https://example.test/edited"&&
+              textOf(gValidation).find(L"其他位置")!=wstring::npos&&closePrompts==2,
+              "conflicting explicit save reports the conflict and preserves the draft");
+        closeChoice=IDNO;
+    }else gData.sidebarWidth=278;
+    SendMessageW(window,WM_CLOSE,0,0);
+    AppData disk;
+    check(!IsWindow(window)&&saveCalls==(recover?1:0)&&loadAppDataFromPath(testDataPath,disk)&&
+          disk.folders.front()->name=="Changed elsewhere","exit keeps external changes even after local layout changes");
+}
+
+int main(int argc,char** argv) {
     std::cout.setf(std::ios::unitbuf);SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
     gServices={loadTestData,saveTestData,
         [](EnvironmentSettings& env){return loadEnvironmentSettings(env,testDataPath);},
-        [](const EnvironmentSettings& env){return saveEnvironmentSettings(env,testDataPath);},testTaskDialog};
+        [](const EnvironmentSettings&,const EnvironmentSettings& env){return saveEnvironmentSettings(env,testDataPath);},
+        testTaskDialog,{},{},{}};
     testMode=argc>1;SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     wchar_t executable[MAX_PATH]{};GetModuleFileNameW(nullptr,executable,MAX_PATH);
     auto testRoot=std::filesystem::path(executable).parent_path()/L"ui-sandbox";
     if(testMode)testRoot/=toWide(newId());testDataPath=(testRoot/L"data.json").wstring();
     if(!testMode){CoUninitialize();return runMainWindow(GetModuleHandleW(nullptr),SW_SHOWNORMAL,gServices);}
+    const string mode=argv[1];
+    WorkspaceStore workspace(testDataPath);
+    HANDLE locked=INVALID_HANDLE_VALUE;
+    if(mode!="--test"){
+        AppData fixture;loadTestData(fixture);
+        if(mode=="--recover"){
+            check(saveAppDataToPath(fixture,testDataPath+L".bak.1"),"recovery fixture has a usable backup");
+            std::ofstream(std::filesystem::path(testDataPath),std::ios::binary)<<"{damaged";
+        }else{
+            check(saveAppDataToPath(fixture,testDataPath),"startup fixture is saved");
+            locked=CreateFileW(testDataPath.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+            check(locked!=INVALID_HANDLE_VALUE,"startup fixture is locked");
+        }
+        gServices.loadData=[&](AppData& data){return workspace.load(data);};
+        gServices.saveData=[&](const AppData& data){++saveCalls;return workspace.save(data);};
+        gServices.saveLayout=[&](const AppData& data){return workspace.saveLayout(data);};
+        gServices.restoreBackup=[&]{return workspace.restoreBackup();};
+        gServices.saveConflictCopy=[&](const AppData& data){return workspace.saveConflictCopy(data);};
+    }
     gInstance=GetModuleHandleW(nullptr);gDpi=GetDpiForSystem();
     WNDCLASSW find{};find.hInstance=gInstance;find.lpfnWndProc=responseFindPanelProc;find.lpszClassName=L"FeatherApiResponseFind";find.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&find);
     WNDCLASSW wc{};wc.hInstance=gInstance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"FeatherApiControllerTests";RegisterClassW(&wc);
     HWND window=CreateWindowW(wc.lpszClassName,L"FeatherApi tests",WS_OVERLAPPEDWINDOW,0,0,1280,820,nullptr,nullptr,gInstance,nullptr);
-    check(window!=nullptr,"test window creates with isolated data");if(window)runControllerTests();
+    if(locked!=INVALID_HANDLE_VALUE)CloseHandle(locked);
+    check(window!=nullptr,"test window creates with isolated data");
+    if(window){if(mode=="--test")runControllerTests();else testWorkspaceWindow(mode,window);}
     if(gRichEditModule){FreeLibrary(gRichEditModule);gRichEditModule=nullptr;}
     CoUninitialize();std::cout<<failures<<" failure(s)\n";return failures?1:0;
 }

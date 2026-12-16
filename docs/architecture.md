@@ -7,13 +7,13 @@ FeatherApi 使用 C++17、Win32 和 WinHTTP。模块在编译时形成静态库�
 | 目录 | 职责 | CMake 目标 |
 | --- | --- | --- |
 | `src/domain` | 请求、用例、目录、响应模型；编辑基线、脏状态比较、导航及搜索规则；字段规范化 | `FeatherDomain` |
-| `src/application` | OpenAPI / Swagger 文档映射、导入冲突处理、请求复制 | `FeatherApplication` |
-| `src/infrastructure` | JSON 文件持久化、原子替换、损坏文件备份；WinHTTP、表单编码与文件读取 | `FeatherInfrastructure` |
+| `src/application` | OpenAPI / Swagger 文档映射、导入冲突处理、请求复制和 URL 参数同步 | `FeatherApplication` |
+| `src/infrastructure` | SQLite 工作区、JSON 迁移、布局与环境配置、备份恢复、WinHTTP、表单编码与文件读取 | `FeatherInfrastructure` |
 | `src/json` | JSON 解析、校验、格式化和序列化公共能力 | `FeatherJson` |
 | `src/platform` | Windows 头文件配置、UTF-8 转换、GUID 生成 | `FeatherPlatform` |
 | `src/ui` | Win32 窗口、控件、事件、异步任务及界面状态 | `FeatherUi` |
 | `src/app` | 程序入口及生产依赖组装 | `FeatherApi` |
-| `tests` | 功能与真实 Win32 控制器回归 | 两个测试 EXE |
+| `tests` | 功能、增量保存、SQLite、流式上传和真实 Win32 控制器回归 | 五个离线测试 EXE，另有公网测试入口 |
 | `cmake` | 构建辅助、Visual Studio 兼容入口、依赖边界检查 | `FeatherArchitecture` 测试 |
 | `scripts` | 工具链发现、构建、测试、打包入口 | — |
 
@@ -38,15 +38,42 @@ flowchart TD
 - 按需包含模块头文件，例如 `application/openapi_import.h`，不再使用聚合全部声明的 `app.h`。
 - `domain/models.h` 只定义数据模型，不持有 HWND、HINTERNET 或线程；这些运行时资源归 UI / HTTP 实现所有。
 - `json/json.h` 是校验、格式化的公共接口。`json/detail/value.h` 是应用导入和存储序列化共享的内部 JSON 表示；界面不应直接操作它。
-- `MainWindowServices` 显式传入加载、保存和 TaskDialog 函数。生产依赖在 `src/app/main.cpp` 组装；测试使用独立文件和可控弹窗结果，不访问日常数据。
+- `src/app/main.cpp` 为当前工作区创建一个 `SqliteWorkspace`，通过 `MainWindowServices` 提供读写、恢复、另存副本和布局保存操作。测试使用独立文件和可控的对话框结果，不访问日常数据。
 - 保留 WinHTTP 取消句柄接口和原有任务生命周期。HTTP 抽象、窗口内部状态对象及更细的控件拆分可随具体功能继续演进。
 - `FeatherArchitecture` 检查模块间的本地头文件依赖，阻止 domain 依赖基础设施、应用逻辑反向依赖 UI 等情况。新增模块时需要明确更新允许关系。
 
 UI 测试目前仍通过包含 `ui/main_window.cpp` 访问内部控制器，测试目标不再链接 `FeatherUi`，因此不会重复定义。依赖替换已改为 `MainWindowServices`，不再通过宏重命名生产函数。主窗口仍是单窗口控制器，内部保留原有状态与事件处理；本次重构没有把它改造成完整的 MVC 框架。
 
+## 编辑与搜索（v3.3.0）
+
+- `ui/sidebar_tree.cpp` 按目录顺序保存节点，结构变化时重建。搜索期间缓存宽字符名称、URL 和各项自身是否命中。先向子节点传递目录或请求的命中状态，再向上补齐祖先，避免仅一个用例匹配时显示其他用例。新查询在输入暂停 45 ms 后处理，清空、方向键和回车可提前刷新。普通保存沿用树节点。改名或修改地址后只增删受影响的行，并重新计算同名接口的提示，退出搜索后释放文本缓存。
+- Rich Edit 的正文修改先标记当前标签，暂停输入 120 ms 后合并读取，输入法组词期间推迟。保存、发送、切换、复制和关闭等操作使用草稿前同步正文。JSON 校验复用解析器的标量规则，以栈记录待闭合的括号，格式化直接使用校验结果。请求格式化输出和压缩输入最多 8 MiB，发送和格式化输入仍限 2 MiB。
+- 响应查找保留非重叠匹配规则。少量命中用 32 位偏移量，密集命中按 512 个字符分块，用位图和块前累计数量定位。相邻同色高亮合并为一个 Rich Edit 范围，当前命中保持独立。
+- SQLite 沿用版本 1 的表结构。用例分别比较字段 JSON、响应原文和格式化响应，按变化列生成 UPDATE，整行共用一个版本号。大响应字段借用不可变数据，语句完成时立即解除绑定。当前响应任一字段达到 1 MiB 时，单次写入连接的页缓存目标为 8 MiB，仅固定磁盘尝试映射数据库前 64 MiB 用于读取。连接关闭后释放，日志与同步策略不变。映射读取的磁盘 I/O 错误可能导致进程退出，具体限制见 [SQLite 内存映射说明](https://www.sqlite.org/mmap.html)。
+
+## 工作区保存与响应刷新（v3.2.0）
+
+- CMake 链接 Windows SDK 的 `winsqlite3.lib`，程序运行时使用系统 `winsqlite3.dll`。主库为 `data.db`，以 `PRAGMA user_version` 标记格式。遇到不支持的格式或读取错误时停用编辑和保存。
+- 首次迁移沿用 `WorkspaceStore` 的 JSON 读取、损坏保护和环境迁移逻辑。先在同目录临时库写入并重读、比对内容，再持旧工作区锁复核原文件版本，发布时禁止替换已存在的主库。已有数据库的后续启动不会读取旧 JSON。检测到孤立备份或事务日志时阻止自动建库。
+- `catalog` 记录节点类型、ID、父节点和显示顺序。每个请求、用例的字段分别保存在 `requests` 和 `cases` 的单条 JSON 记录中，大响应使用独立 BLOB 列。当前启动仍会读入所有记录。编辑后由 `planSave` 按目标 ID 计算差异，跳过其他草稿。只有结构发生变化时才生成目录变更。提交后 `acceptSave` 更新相应基线，失败时恢复暂存的用例并保留编辑器草稿。
+- 每次写入使用 `BEGIN IMMEDIATE`、目录版本和逐条记录版本校验。不同窗口修改不同记录可独立提交，同一记录冲突时整笔回滚。目录结构被其他窗口改动时需要重开。无修改保存只检查库版本和目录版本。每次打开工作区后首次写入前制作快照，在事务内写入并核对记录后轮转备份，最后提交。默认 DELETE 日志模式在持有写入保留锁、尚未改页时复制主文件，其他日志模式使用 SQLite 在线备份 API。
+- `data.json.layout.json` 单独记录侧栏宽度、请求面板高度和目录展开状态。加载时按目录 ID 应用展开状态。无待保存内容时退出只检查布局变化，不重写工作区。环境配置仍独立写入 `environments.json`。
+- 请求开始、取消或网络失败时，界面只更新请求状态和相关控件，避免重复写入和着色上次响应正文。收到新响应后再刷新当前视图和查找结果。
+
+备份顺序、恢复条件与文件位置见[工作区备份与恢复](interaction.md#工作区备份与恢复)。
+
+## 数据流与性能（v3.1.0）
+
+- `application/url_query.cpp` 处理 URL 草稿、查询项解析和元数据合并。URL 在编辑通知中同步。Rich Edit 的正文读取、纯文本载入、着色和选词集中在 `ui/editor/code_editor.cpp`。
+- `WorkspaceContent` 在加载或保存成功时记录基线。编辑检查按引用比较，发现首处差异即可返回。目录顺序、嵌套关系和未打开的请求仍参与比较。读取旧工作区时，同类对象的重复 ID 保留第一次出现的值，后续对象分配新 ID，防止放弃修改时还原到另一条记录。
+- 保存时只读取目录节点的展开状态。导入和新增用例需要重建目录树。搜索产生的临时展开状态不写入布局。
+- `ResponseBody` 在用例、标签和保存基线间共享不可变正文。原文与格式化文本相同时只保留一份。普通请求使用 `ResponseMode::Compact`，导入使用 `RawOnly`。查找时从 Rich Edit 读取实际字符位置，避免 CRLF 导致偏移，关闭查找后释放全文索引。可见区域高亮在 `ui/response/response_search.cpp` 中处理。
+- `ui/openapi_download.cpp` 在下载线程校验 HTTP 结果并调用 `prepareOpenApiImport`。JSON 对象保留字段顺序和同名键后值覆盖规则，大对象在解析时建立临时索引。导入计划不引用活动工作区。UI 收到完成消息后根据 ID 重新查找目录，预览和应用各自对当前目录建立索引，避免复制整个子树或二次解析。文档内按目录、方法和 URL 忽略大小写去重，已有请求的 URL 保持区分大小写。
+- Multipart 发送前打开并测量文件，按 64 KiB 分块读取并用 `WinHttpWriteData` 写出。请求体与请求头使用同一边界。只有 WinHTTP 明确要求重发时才回到文件开头，最多重发 10 次。普通传输错误不会自动重发。每次请求使用独立会话，避免自动 Cookie 跨标签复用。
+
 ## 开发命令
 
-要求 Windows、Visual Studio C++ x64 工具和 Windows SDK，以及 CMake 3.20+、Ninja。推荐安装 Visual Studio 的 C++ CMake 工具组件。脚本通过 `vswhere` 发现安装位置，支持不同 VS 版本及版本类型。
+要求提供 WinSQLite 的 Windows 10/11、Visual Studio C++ x64 工具和包含 `winsqlite/winsqlite3.h` 的 Windows SDK，以及 CMake 3.20+、Ninja。推荐安装 Visual Studio 的 C++ CMake 工具组件。脚本通过 `vswhere` 发现安装位置。
 
 在项目根目录运行：
 
@@ -88,9 +115,13 @@ ctest --preset release
 ## 测试与开发规则
 
 - `FeatherArchitecture`：模块依赖边界。
-- `FeatherApiSelfTests`：数据往返和旧格式兼容、JSON、OpenAPI、请求复制、编辑状态、本地 HTTP、响应大小限制与取消。
-- `FeatherApiUiTests --test`：真实 Win32 控制器的保存失败、关闭确认、标签页、键盘导航和布局规则。测试使用 EXE 旁的独立 `ui-sandbox` 目录。
+- `FeatherApiSelfTests` 覆盖数据往返、旧格式兼容、并发保存、备份轮转与恢复、布局独立保存、JSON、OpenAPI、请求复制、编辑状态、本地 HTTP、响应大小限制与取消。
+- `FeatherSaveDeltaTests` 验证草稿隔离与增量基线。`FeatherSqliteTests` 使用系统 SQLite 检查旧工作区迁移、事务回滚、锁冲突、备份恢复与版本保护。
+- `FeatherApiHttpStreamTests` 使用回环服务检查 Multipart 的实际字节、大小限制、重定向、取消、超时、Cookie 隔离和响应格式。
+- `FeatherApiUiTests --test` 验证真实 Win32 控制器的保存失败、关闭确认、标签页、键盘导航、布局及响应正文刷新次数。测试使用 EXE 旁的独立 `ui-sandbox` 目录。
+- CTest 的 `Workspace_locked`、`Workspace_retry`、`Workspace_recover` 分别验证读取受阻后安全退出、解除占用后重试、确认恢复后遇到外部修改时保留草稿。
+- 在 Windows 交互式桌面上运行 `python -B scripts/local_e2e.py` 可用本机 HTTP 服务驱动 Release 程序，验证真实读写、请求、查找、双实例、损坏保护及 5000 个接口的导入。可传 `--exe` 指定已打包的程序。
 
 新增源文件只需加入对应 CMake 目标；修改界面行为时更新控制器回归，修改导入、存储或请求行为时更新功能回归。避免把业务规则重新放进窗口消息分发或存储代码。各头文件自行包含所需依赖。
 
-本次保留原有 JSON 字段、默认数据位置 `%LOCALAPPDATA%\FeatherApi-Win32\data.json`、损坏文件备份与临时文件替换逻辑，无需迁移用户数据。自动测试不能代替真实显示器上的视觉、鼠标和输入法检查。
+自动测试不能代替真实显示器上的视觉、鼠标和输入法检查。

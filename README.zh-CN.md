@@ -26,9 +26,9 @@ FeatherApi 是一款面向 Windows 的极致轻量级 API 调试工具。
 | 底层开发语言 | C++17 |
 | UI 技术 | **Windows 原生 Win32 API + Common Controls** |
 | HTTP 实现 | Windows WinHTTP |
+| 工作区 | Windows 内置 SQLite（winsqlite3.dll） |
 | 第三方运行时 | 无 Electron / 无 .NET Runtime 要求 |
-| 安装包大小 | **v2.0.0：ZIP 约 527 KiB；EXE 约 915 KiB** |
-| 空闲内存占用 | **约 18.9 MB** |
+| x64 Release 体积 | v3.3.0 未签名构建，ZIP 约 615 KiB，EXE 1121.5 KiB |
 
 FeatherApi 的轻量来自架构选择：只依赖 Windows 系统组件，无需安装额外依赖即可使用。
 
@@ -58,11 +58,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-real.ps1
 
 日常操作、快捷键与交互回归说明见 [交互说明](docs/interaction.md)。
 
-默认数据文件位于：
+默认工作区使用 Windows 10/11 自带的 SQLite，数据文件位于
 
 ```text
-%LOCALAPPDATA%\FeatherApi-Win32\data.json
+%LOCALAPPDATA%\FeatherApi-Win32\data.db
 ```
+
+v3.3.0 可直接打开 v3.2.0 创建的数据库。首次运行时如果只有旧版 `data.json`，程序会自动导入并保留原文件。之后数据库与旧 JSON 各自保存，数据不会双向同步。升级前请先退出旧版本，备份整个工作区文件夹。
+
+Ctrl+S 保存当前接口或用例以及待提交的目录结构变更。其他标签的草稿会保留。Ctrl+Shift+S 保存全部。
 
 ## 许可证
 

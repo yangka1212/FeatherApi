@@ -2,6 +2,9 @@
 #include "domain/normalization.h"
 #include "json/detail/value.h"
 #include "platform/identity.h"
+#include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 
 using namespace feather::json_detail;
 namespace {
@@ -72,61 +75,216 @@ bool bodySample(const Json& root,const Json* media,string& output) {
     }
     if(auto schema=media->get("schema")){output=jsonText(sampleFromSchema(root,schema));return true;}return false;
 }
+
+string folded(string value) {
+    for(char& c:value)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return value;
 }
 
-
-bool importOpenApiJson(ApiFolder& target,const string& document,bool overwrite,OpenApiImportSummary& summary,wstring& error,const string& sourceUrl) {
-    Json root;if(!Parser(document).parse(root)||!root.object()){error=L"OpenAPI 文档不是有效的 JSON。";return false;}
-    bool openApi=root.get("openapi")!=nullptr;string swaggerVersion=getText(root,"swagger");bool swagger=swaggerVersion.rfind("2.",0)==0;
-    if(!openApi&&!swagger){error=L"文档中未找到 openapi 或 swagger 版本字段。";return false;}
-    auto paths=root.get("paths");if(!paths||!paths->object()){error=L"文档中未找到 paths 节点。";return false;}
-    string baseUrl;
-    if(openApi){if(auto servers=root.get("servers");servers&&servers->array()&&!servers->array()->empty())baseUrl=getText(servers->array()->front(),"url");}
-    else {
-        string scheme="https";if(auto schemes=root.get("schemes");schemes&&schemes->array()&&!schemes->array()->empty())scheme=schemes->array()->front().text("https");
-        string host=getText(root,"host");string basePath=getText(root,"basePath");baseUrl=host.empty()?basePath:scheme+"://"+host+basePath;
-    }
-    baseUrl=resolveImportBase(baseUrl,sourceUrl);
-    auto findOrCreateTagFolder=[&](const string& tag)->ApiFolder*{
-        string name=trimText(tag);if(name.empty())return &target;for(auto& child:target.children)if(equalsIgnoreCase(child->name,name))return child.get();
-        auto folder=std::make_unique<ApiFolder>();folder->id=newId();folder->name=name;ApiFolder* pointer=folder.get();target.children.push_back(std::move(folder));return pointer;
-    };
-    const char* methods[]={"get","post","put","patch","delete","head","options"};
-    std::vector<string> plannedKeys;
-    for(const auto& pathEntry:*paths->object()) {
-        auto pathObject=pathEntry.second.object();if(!pathObject)continue;
-        for(const auto& methodEntry:*pathObject) {
-            auto knownMethod=std::find_if(std::begin(methods),std::end(methods),[&](const char* method){return equalsIgnoreCase(methodEntry.first,method);});if(knownMethod==std::end(methods))continue;const char* method=*knownMethod;const Json* operationPointer=resolveRef(root,&methodEntry.second);if(!operationPointer||!operationPointer->object())continue;const Json& operation=*operationPointer;
-            std::vector<string> tags;if(auto tagValues=operation.get("tags");tagValues&&tagValues->array())for(const auto& tag:*tagValues->array()){string name=trimText(tag.text());if(!name.empty()&&std::none_of(tags.begin(),tags.end(),[&](const string& existing){return equalsIgnoreCase(existing,name);}))tags.push_back(std::move(name));}
-            if(tags.empty())tags.push_back({});
-            string upper=method;for(char& c:upper)c=(char)std::toupper((unsigned char)c);string url=combineUrl(baseUrl,pathEntry.first);
-            string name=trimText(getText(operation,"summary",getText(operation,"operationId",getText(operation,"description",upper+" "+pathEntry.first))));if(name.empty())name=upper+" "+pathEntry.first;
-            auto buildRequest=[&](){
-                auto result=std::make_unique<ApiRequest>();result->id=newId();result->name=name;result->method=upper;result->url=url;
-                auto applyParameters=[&](const Json* parameters){
-                    if(!parameters||!parameters->array())return;
-                    for(const auto& unresolved:*parameters->array()){
-                        const Json* resolved=resolveRef(root,&unresolved);if(!resolved)continue;string where=getText(*resolved,"in"),key=getText(*resolved,"name");if(key.empty())continue;string value=parameterValue(root,*resolved),type=parameterType(root,*resolved),description=parameterDescription(root,*resolved);
-                        if(equalsIgnoreCase(where,"query"))result->query.push_back({true,key,value,type,description});
-                        else if(equalsIgnoreCase(where,"header"))result->headers.push_back({true,key,value,type,description});
-                        else if(equalsIgnoreCase(where,"body")){result->bodyType="JSON";string sample;if(auto example=resolved->get("example"))sample=jsonText(*example);else if(auto schema=resolved->get("schema"))sample=jsonText(sampleFromSchema(root,schema));result->body=sample.empty()?"{}":sample;}
-                    }
-                };
-                auto pathParameters=std::find_if(pathObject->begin(),pathObject->end(),[](const auto& entry){return entry.first=="parameters";});if(pathParameters!=pathObject->end())applyParameters(&pathParameters->second);applyParameters(operation.get("parameters"));
-                if(openApi)if(auto requestBody=resolveRef(root,operation.get("requestBody")))if(auto content=requestBody->get("content");content&&content->object()&&!content->object()->empty()){
-                    const Json* formMedia=nullptr;const Json* jsonMedia=nullptr;for(const auto& candidate:*content->object()){if(containsIgnoreCase(candidate.first,"multipart/form-data"))formMedia=&candidate.second;else if(!jsonMedia&&containsIgnoreCase(candidate.first,"application/json"))jsonMedia=&candidate.second;}
-                    if(formMedia){result->bodyType="Multipart Form Data";if(const Json* media=resolveRef(root,formMedia))appendSchemaFields(root,media->get("schema"),result->formFields);}
-                    else {const Json* media=jsonMedia?jsonMedia:&content->object()->begin()->second;string sample;if(bodySample(root,media,sample)){result->bodyType="JSON";result->body=sample;}}
-                }
-                return result;
-            };
-            for(const auto& tag:tags){
-                ApiFolder* folder=findOrCreateTagFolder(tag);string plannedKey=folder->id+"|"+upper+"|"+url;if(std::any_of(plannedKeys.begin(),plannedKeys.end(),[&](const string& existing){return equalsIgnoreCase(existing,plannedKey);}))continue;plannedKeys.push_back(std::move(plannedKey));ApiRequest* conflict=nullptr;for(auto& existing:folder->requests)if(_stricmp(existing->method.c_str(),upper.c_str())==0&&existing->url==url){conflict=existing.get();break;}
-                if(conflict&&!overwrite){++summary.skipped;continue;}auto imported=buildRequest();
-                if(conflict){conflict->name=imported->name;conflict->method=imported->method;conflict->url=imported->url;conflict->query=std::move(imported->query);conflict->headers=std::move(imported->headers);conflict->bodyType=imported->bodyType;conflict->body=imported->body;conflict->formFields=std::move(imported->formFields);++summary.overwritten;}
-                else{folder->requests.push_back(std::move(imported));++summary.added;}
-            }
+void appendParameters(const Json& root,const Json* parameters,RequestContent& request) {
+    if(!parameters||!parameters->array())return;
+    for(const auto& unresolved:*parameters->array()){
+        const Json* parameter=resolveRef(root,&unresolved);
+        if(!parameter)continue;
+        const auto where=getText(*parameter,"in"),key=getText(*parameter,"name");
+        if(key.empty())continue;
+        if(equalsIgnoreCase(where,"body")){
+            request.bodyType="JSON";
+            string sample;
+            if(auto example=parameter->get("example"))sample=jsonText(*example);
+            else if(auto schema=parameter->get("schema"))sample=jsonText(sampleFromSchema(root,schema));
+            request.body=sample.empty()?"{}":std::move(sample);
+        }else if(equalsIgnoreCase(where,"query")||equalsIgnoreCase(where,"header")){
+            auto& entries=equalsIgnoreCase(where,"query")?request.query:request.headers;
+            entries.push_back({true,key,parameterValue(root,*parameter),parameterType(root,*parameter),
+                               parameterDescription(root,*parameter)});
         }
     }
+}
+
+void readRequestBody(const Json& root,const Json& operation,RequestContent& request) {
+    const auto* body=resolveRef(root,operation.get("requestBody"));
+    const auto* content=body?body->get("content"):nullptr;
+    if(!content||!content->object()||content->object()->empty())return;
+    const Json* formMedia=nullptr;
+    const Json* jsonMedia=nullptr;
+    for(const auto& candidate:*content->object()){
+        if(containsIgnoreCase(candidate.first,"multipart/form-data"))formMedia=&candidate.second;
+        else if(!jsonMedia&&containsIgnoreCase(candidate.first,"application/json"))jsonMedia=&candidate.second;
+    }
+    if(formMedia){
+        request.bodyType="Multipart Form Data";
+        if(const auto* media=resolveRef(root,formMedia))appendSchemaFields(root,media->get("schema"),request.formFields);
+    }else{
+        const auto* media=jsonMedia?jsonMedia:&content->object()->front().second;
+        string sample;
+        if(bodySample(root,media,sample)){
+            request.bodyType="JSON";
+            request.body=std::move(sample);
+        }
+    }
+}
+
+// The first matching folder and first matching request win, as in the tree.
+// Index only the immediate children and the requests of each affected folder.
+// Preview and apply build fresh indices so edits made after preview are visible.
+template<class Folder>
+OpenApiImportSummary processImport(Folder& target,const OpenApiImportPlan& plan,bool overwrite,
+                                   std::unordered_set<string>* changedRequests = nullptr) {
+    OpenApiImportSummary summary;
+    std::unordered_map<string,Folder*> children;
+    children.reserve(target.children.size());
+    for(const auto& child:target.children)children.try_emplace(folded(child->name),child.get());
+    for(const auto& group:plan.groups){
+        Folder* folder=&target;
+        if(!group.tag.empty()){
+            auto found=children.find(folded(group.tag));
+            if(found!=children.end())folder=found->second;
+            else if constexpr(std::is_const_v<Folder>){
+                summary.added+=static_cast<int>(group.requestIndices.size());
+                continue;
+            }else{
+                auto child=std::make_unique<ApiFolder>();
+                child->id=newId();
+                child->name=group.tag;
+                folder=child.get();
+                target.children.push_back(std::move(child));
+            }
+        }
+        // Unlike duplicates within a document, existing URLs are case-sensitive.
+        std::unordered_map<string,size_t> existing;
+        existing.reserve(folder->requests.size());
+        for(size_t i=0;i<folder->requests.size();++i){
+            const auto& request=*folder->requests[i];
+            existing.try_emplace(folded(request.method)+"|"+request.url,i);
+        }
+        for(const auto index:group.requestIndices){
+            const auto& request=plan.requests[index];
+            const auto match=existing.find(folded(request.method)+"|"+request.url);
+            if(match==existing.end()){
+                ++summary.added;
+                if constexpr(!std::is_const_v<Folder>){
+                    auto added=std::make_unique<ApiRequest>();
+                    added->id=newId();
+                    request.apply(*added);
+                    if (changedRequests) changedRequests->insert(added->id);
+                    folder->requests.push_back(std::move(added));
+                }
+            }else if(overwrite){
+                ++summary.overwritten;
+                if constexpr(!std::is_const_v<Folder>){
+                    auto& updated = *folder->requests[match->second];
+                    request.apply(updated);
+                    if (changedRequests) changedRequests->insert(updated.id);
+                }
+            }else ++summary.skipped;
+        }
+    }
+    return summary;
+}
+}
+
+bool prepareOpenApiImport(const string& document,OpenApiImportPlan& plan,wstring& error,
+                          const string& sourceUrl,const std::atomic<bool>* cancel) {
+    plan={};
+    error.clear();
+    const auto cancelled=[&](){return cancel&&cancel->load(std::memory_order_relaxed);};
+    if(cancelled())return false;
+    Json root;
+    if(!Parser(document).parse(root)||!root.object()){error=L"OpenAPI 文档不是有效的 JSON。";return false;}
+    const bool openApi=root.get("openapi")!=nullptr;
+    if(!openApi&&getText(root,"swagger").rfind("2.",0)!=0){error=L"文档中未找到 openapi 或 swagger 版本字段。";return false;}
+    const auto* paths=root.get("paths");
+    if(!paths||!paths->object()){error=L"文档中未找到 paths 节点。";return false;}
+    string baseUrl;
+    if(openApi){
+        if(auto servers=root.get("servers");servers&&servers->array()&&!servers->array()->empty())
+            baseUrl=getText(servers->array()->front(),"url");
+    }else{
+        string scheme="https";
+        if(auto schemes=root.get("schemes");schemes&&schemes->array()&&!schemes->array()->empty())
+            scheme=schemes->array()->front().text("https");
+        const auto host=getText(root,"host"),basePath=getText(root,"basePath");
+        baseUrl=host.empty()?basePath:scheme+"://"+host+basePath;
+    }
+    baseUrl=resolveImportBase(baseUrl,sourceUrl);
+    OpenApiImportPlan pending;
+    pending.requests.reserve(paths->object()->size());
+    std::unordered_map<string,size_t> groups;
+    std::vector<std::unordered_set<string>> seen;
+    const char* methods[]={"get","post","put","patch","delete","head","options"};
+    for(const auto& path:*paths->object()){
+        if(cancelled())return false;
+        const auto* operations=path.second.object();
+        if(!operations)continue;
+        const auto* parameters=path.second.get("parameters");
+        for(const auto& entry:*operations){
+            const auto method=folded(entry.first);
+            if(std::find(std::begin(methods),std::end(methods),method)==std::end(methods))continue;
+            const auto* operation=resolveRef(root,&entry.second);
+            if(!operation||!operation->object())continue;
+
+            const string url=combineUrl(baseUrl,path.first);
+            const string key=method+"|"+folded(url);
+            bool include=false;
+            auto addTag=[&](const string& tag){
+                const auto [it,created]=groups.try_emplace(folded(tag),pending.groups.size());
+                if(created){
+                    pending.groups.push_back({tag,{}});
+                    seen.emplace_back();
+                }
+                const auto group=it->second;
+                if(seen[group].insert(key).second){
+                    pending.groups[group].requestIndices.push_back(pending.requests.size());
+                    include=true;
+                }
+            };
+            bool tagged=false;
+            if(const auto* tags=operation->get("tags");tags&&tags->array()){
+                for(const auto& tag:*tags->array()){
+                    auto name=trimText(tag.text());
+                    if(name.empty())continue;
+                    tagged=true;
+                    addTag(name);
+                }
+            }
+            if(!tagged)addTag({});
+            if(!include)continue;
+
+            auto& request=pending.requests.emplace_back();
+            request.method=normalizedMethod(method);
+            request.url=url;
+            request.bodyType="None";
+            const auto fallback=request.method+" "+path.first;
+            request.name=trimText(getText(*operation,"summary",getText(*operation,"operationId",getText(*operation,"description",fallback))));
+            if(request.name.empty())request.name=fallback;
+            appendParameters(root,parameters,request);
+            appendParameters(root,operation->get("parameters"),request);
+            if(openApi)readRequestBody(root,*operation,request);
+        }
+    }
+    if(cancelled())return false;
+    plan=std::move(pending);
+    return true;
+}
+
+OpenApiImportSummary previewOpenApiImport(const ApiFolder& target,const OpenApiImportPlan& plan) {
+    return processImport(target,plan,false);
+}
+
+OpenApiImportSummary applyOpenApiImport(ApiFolder& target,const OpenApiImportPlan& plan,bool overwrite,
+                                        std::unordered_set<string>* changedRequests) {
+    return processImport(target,plan,overwrite,changedRequests);
+}
+
+bool importOpenApiJson(ApiFolder& target,const string& document,bool overwrite,OpenApiImportSummary& summary,
+                       wstring& error,const string& sourceUrl) {
+    OpenApiImportPlan plan;
+    if(!prepareOpenApiImport(document,plan,error,sourceUrl))return false;
+    const auto applied=applyOpenApiImport(target,plan,overwrite);
+    summary.added+=applied.added;
+    summary.overwritten+=applied.overwritten;
+    summary.skipped+=applied.skipped;
+    summary.skippedOperations+=applied.skippedOperations;
     return true;
 }

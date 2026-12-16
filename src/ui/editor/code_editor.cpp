@@ -1,0 +1,181 @@
+#include "ui/editor/code_editor.h"
+#include <richole.h>
+#include <tom.h>
+#include <algorithm>
+#include <cstring>
+
+namespace codeEditor {
+using std::wstring;
+
+// Rich Edit character positions use a single CR for each paragraph. Read that
+// same representation for coloring, hit testing and search selection offsets.
+wstring richText(HWND editor) {
+    GETTEXTLENGTHEX length{GTL_NUMCHARS | GTL_PRECISE, 1200};
+    auto count = (size_t)SendMessageW(editor, EM_GETTEXTLENGTHEX, (WPARAM)&length, 0);
+    wstring value(count + 1, L'\0');
+    GETTEXTEX get{};
+    get.cb = (DWORD)(value.size() * sizeof(wchar_t));
+    get.codepage = 1200;
+    auto copied = SendMessageW(editor, EM_GETTEXTEX, (WPARAM)&get, (LPARAM)value.data());
+    value.resize((size_t)copied);
+    return value;
+}
+
+void style(HWND editor, bool json, COLORREF foreground) {
+    CHARFORMAT2W format{};
+    format.cbSize = sizeof(format);
+    format.dwMask = CFM_COLOR | CFM_BOLD | CFM_BACKCOLOR;
+    format.crTextColor = foreground;
+    format.dwEffects = CFE_AUTOBACKCOLOR;
+    SendMessageW(editor, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&format);
+    format.dwMask = CFM_COLOR | CFM_BOLD;
+    format.dwEffects = 0;
+    PARAFORMAT2 paragraph{};
+    paragraph.cbSize = sizeof(paragraph);
+    paragraph.dwMask = PFM_LINESPACING;
+    paragraph.bLineSpacingRule = 5;
+    paragraph.dyLineSpacing = 24;
+    SendMessageW(editor, EM_SETSEL, 0, -1);
+    SendMessageW(editor, EM_SETPARAFORMAT, 0, (LPARAM)&paragraph);
+    // Bound per-token native messages for large request and response bodies.
+    if (json && GetWindowTextLengthW(editor) <= 512 * 1024) {
+        wstring text = richText(editor);
+        size_t first = text.find_first_not_of(L" \t\r\n");
+        if (first != wstring::npos && (text[first] == L'{' || text[first] == L'[')) {
+            size_t spans = 0;
+            for (size_t i = 0; i < text.size() && spans < 20000;) {
+                size_t start = i;
+                COLORREF color = RGB(100, 116, 139);
+                bool bold = false;
+                if (text[i] == L'"') {
+                    ++i;
+                    while (i < text.size()) {
+                        if (text[i] == L'\\') {
+                            i = std::min(text.size(), i + 2);
+                            continue;
+                        }
+                        if (text[i++] == L'"') break;
+                    }
+                    size_t next = text.find_first_not_of(L" \t\r\n", i);
+                    bold = next != wstring::npos && text[next] == L':';
+                    color = bold ? RGB(29, 78, 160) : RGB(21, 128, 61);
+                } else if (text[i] == L'-' || (text[i] >= L'0' && text[i] <= L'9')) {
+                    ++i;
+                    while (i < text.size() &&
+                           ((text[i] >= L'0' && text[i] <= L'9') || text[i] == L'.' || text[i] == L'e' ||
+                            text[i] == L'E' || text[i] == L'+' || text[i] == L'-'))
+                        ++i;
+                    color = RGB(180, 83, 9);
+                } else if (text.compare(i, 4, L"true") == 0 || text.compare(i, 4, L"null") == 0) {
+                    i += 4;
+                    color = RGB(126, 34, 206);
+                } else if (text.compare(i, 5, L"false") == 0) {
+                    i += 5;
+                    color = RGB(126, 34, 206);
+                } else {
+                    ++i;
+                    continue;
+                }
+                format.crTextColor = color;
+                format.dwEffects = bold ? CFE_BOLD : 0;
+                SendMessageW(editor, EM_SETSEL, (WPARAM)start, (LPARAM)i);
+                SendMessageW(editor, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&format);
+                ++spans;
+            }
+        }
+    }
+}
+
+void restyleEditable(HWND editor, bool json, COLORREF foreground) {
+    IUnknown* richEdit = nullptr;
+    ITextDocument* document = nullptr;
+    SendMessageW(editor, EM_GETOLEINTERFACE, 0, (LPARAM)&richEdit);
+    if (richEdit) {
+        richEdit->QueryInterface(__uuidof(ITextDocument), (void**)&document);
+        richEdit->Release();
+    }
+    if (!document) return;
+    // Syntax colors are presentation, not edits: keep the user's undo/redo history intact.
+    if (FAILED(document->Undo(tomSuspend, nullptr))) {
+        document->Release();
+        return;
+    }
+    CHARRANGE selection{};
+    POINT scroll{};
+    SendMessageW(editor, EM_EXGETSEL, 0, (LPARAM)&selection);
+    SendMessageW(editor, EM_GETSCROLLPOS, 0, (LPARAM)&scroll);
+    const LRESULT modified = SendMessageW(editor, EM_GETMODIFY, 0, 0);
+    const LRESULT eventMask = SendMessageW(editor, EM_SETEVENTMASK, 0, 0);
+    const bool visible = (GetWindowLongPtrW(editor, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (visible) SendMessageW(editor, WM_SETREDRAW, FALSE, 0);
+    style(editor, json, foreground);
+    SendMessageW(editor, EM_EXSETSEL, 0, (LPARAM)&selection);
+    SendMessageW(editor, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
+    SendMessageW(editor, EM_SETMODIFY, modified, 0);
+    SendMessageW(editor, EM_SETEVENTMASK, 0, eventMask);
+    document->Undo(tomResume, nullptr);
+    document->Release();
+    if (visible) {
+        SendMessageW(editor, WM_SETREDRAW, TRUE, 0);
+        InvalidateRect(editor, nullptr, FALSE);
+    }
+}
+
+struct PlainBodyStream {
+    const char* data;
+    size_t remaining;
+};
+DWORD CALLBACK readPlainBody(DWORD_PTR cookie, LPBYTE buffer, LONG count, LONG* copied) {
+    auto& source = *(PlainBodyStream*)cookie;
+    *copied = (LONG)std::min(source.remaining, (size_t)count);
+    std::memcpy(buffer, source.data, (size_t)*copied);
+    source.data += *copied;
+    source.remaining -= (size_t)*copied;
+    return 0;
+}
+
+bool loadPlainText(HWND h, const wchar_t* value) {
+    // Explicit plain-text streaming keeps Raw RTF headers literal and loads
+    // existing bodies without truncating them to the interactive input limit.
+    size_t length = wcslen(value);
+    const LRESULT limit = SendMessageW(h, EM_GETLIMITTEXT, 0, 0);
+    if (length > (size_t)limit) SendMessageW(h, EM_EXLIMITTEXT, 0, (LPARAM)length);
+    PlainBodyStream source{(const char*)value, length * sizeof(wchar_t)};
+    EDITSTREAM stream{};
+    stream.dwCookie = (DWORD_PTR)&source;
+    stream.pfnCallback = readPlainBody;
+    SendMessageW(h, EM_STREAMIN, SF_TEXT | SF_UNICODE, (LPARAM)&stream);
+    if (length > (size_t)limit) SendMessageW(h, EM_EXLIMITTEXT, 0, limit);
+    SendMessageW(h, EM_SETSEL, 0, 0);
+    SendMessageW(h, EM_EMPTYUNDOBUFFER, 0, 0);
+    SendMessageW(h, EM_SETMODIFY, FALSE, 0);
+    return stream.dwError == 0;
+}
+
+bool jsonValueSelection(const wstring& text, size_t hit, CHARRANGE& range) {
+    size_t first = text.find_first_not_of(L" \t\r\n");
+    if (first == wstring::npos || wstring(L"{[\"").find(text[first]) == wstring::npos) return false;
+    // A JSON string cannot contain a literal line break.
+    size_t cursor = text.find_last_of(L"\r\n", hit);
+    cursor = cursor == wstring::npos ? 0 : cursor + 1;
+    while (cursor <= hit) {
+        size_t open = text.find(L'"', cursor);
+        if (open == wstring::npos || open > hit) return false;
+        size_t close = open + 1;
+        while (close < text.size() && text[close] != L'"') {
+            if (text[close] == L'\r' || text[close] == L'\n') return false;
+            close += text[close] == L'\\' ? 2 : 1;
+        }
+        if (close >= text.size()) return false;
+        if (hit <= close) {
+            size_t next = text.find_first_not_of(L" \t\r\n", close + 1);
+            if (next != wstring::npos && text[next] == L':') return false;
+            range = {(LONG)(open + 1), (LONG)close};
+            return true;
+        }
+        cursor = close + 1;
+    }
+    return false;
+}
+
+} // namespace codeEditor

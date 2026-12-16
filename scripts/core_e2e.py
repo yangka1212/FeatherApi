@@ -20,7 +20,7 @@ import time
 from urllib.parse import urlsplit
 
 from real_e2e import (E2EFailure, Win32Window, force_stop, isolated_workspace,
-                      launch, report, require, stop, until, wait_http)
+                      launch, read_data, report, require, stop, until, wait_http)
 
 
 SEED_FOLDER_ID = "core-e2e-source-folder"
@@ -116,13 +116,6 @@ def seed_data(path: Path) -> None:
              "Children": [], "Requests": []},
         ],
     }, ensure_ascii=False), encoding="utf-8")
-
-
-def read_data(path: Path) -> dict:
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise E2EFailure(f"无法读取生产程序写出的独立数据文件: {error}") from error
 
 
 def source_folder(data: dict) -> dict:
@@ -637,6 +630,9 @@ def run(args: argparse.Namespace) -> None:
                     request["Cases"][0]["BodyContent"] == BODY and
                     request["Cases"][0]["ResponseSummary"].startswith("200 "),
                     "用例快照没有独立 ID 或丢失编辑器内容")
+            require(json.loads(request["Cases"][0]["ResponseRawBody"]) == echoed and
+                    json.loads(request["Cases"][0]["ResponsePrettyBody"]) == echoed,
+                    "用例响应正文在 SQLite 中未完整保存")
             report("PASS 保存请求用例并核对完整快照")
 
             select_tree(window, (0, 0, 0))

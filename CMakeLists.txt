@@ -25,7 +25,7 @@ if(MSVC)
 endif()
 
 # Domain code has no Windows, persistence, network or UI dependencies.
-add_library(FeatherDomain STATIC src/domain/interaction_state.cpp)
+add_library(FeatherDomain STATIC src/domain/interaction_state.cpp src/domain/save_delta.cpp)
 target_link_libraries(FeatherDomain PUBLIC FeatherBuildOptions)
 
 add_library(FeatherPlatform STATIC src/platform/encoding.cpp src/platform/identity.cpp)
@@ -34,13 +34,17 @@ target_link_libraries(FeatherPlatform PUBLIC FeatherBuildOptions PRIVATE ole32)
 add_library(FeatherJson STATIC src/json/json.cpp)
 target_link_libraries(FeatherJson PUBLIC FeatherBuildOptions PRIVATE FeatherPlatform)
 
-add_library(FeatherApplication STATIC src/application/openapi_import.cpp src/application/request_operations.cpp)
+add_library(FeatherApplication STATIC src/application/openapi_import.cpp src/application/request_operations.cpp
+  src/application/url_query.cpp)
 target_link_libraries(FeatherApplication PUBLIC FeatherDomain PRIVATE FeatherJson FeatherPlatform)
 
-add_library(FeatherInfrastructure STATIC src/infrastructure/storage.cpp src/infrastructure/http_client.cpp)
-target_link_libraries(FeatherInfrastructure PUBLIC FeatherDomain PRIVATE FeatherJson FeatherPlatform winhttp shell32 ole32)
+add_library(FeatherInfrastructure STATIC src/infrastructure/storage.cpp src/infrastructure/sqlite_workspace.cpp
+  src/infrastructure/http_client.cpp)
+target_link_libraries(FeatherInfrastructure PUBLIC FeatherDomain PRIVATE FeatherJson FeatherPlatform winhttp winsqlite3 shell32 ole32)
 
-add_library(FeatherUi STATIC src/ui/main_window.cpp src/ui/environment_page.cpp)
+set(FEATHER_UI_COMPONENTS src/ui/environment_page.cpp src/ui/editor/code_editor.cpp src/ui/sidebar_tree.cpp
+  src/ui/response/response_search.cpp src/ui/openapi_download.cpp)
+add_library(FeatherUi STATIC src/ui/main_window.cpp ${FEATHER_UI_COMPONENTS})
 target_include_directories(FeatherUi PRIVATE "${PROJECT_SOURCE_DIR}")
 target_link_libraries(FeatherUi PUBLIC FeatherBuildOptions PRIVATE
   FeatherApplication FeatherInfrastructure FeatherJson FeatherPlatform comctl32 comdlg32 shlwapi)
@@ -56,6 +60,18 @@ if(BUILD_TESTING)
   target_link_libraries(FeatherApiSelfTests PRIVATE
     FeatherApplication FeatherInfrastructure FeatherJson FeatherPlatform comctl32 ws2_32)
   add_test(NAME FeatherApiSelfTests COMMAND FeatherApiSelfTests)
+  add_executable(FeatherSaveDeltaTests tests/save_delta_tests.cpp)
+  target_link_libraries(FeatherSaveDeltaTests PRIVATE FeatherDomain)
+  add_test(NAME FeatherSaveDeltaTests COMMAND FeatherSaveDeltaTests)
+  add_executable(FeatherSqliteTests tests/sqlite_tests.cpp)
+  target_link_libraries(FeatherSqliteTests PRIVATE FeatherInfrastructure FeatherPlatform winsqlite3)
+  add_test(NAME FeatherSqliteTests COMMAND FeatherSqliteTests)
+
+  add_executable(FeatherApiHttpStreamTests tests/http_stream_tests.cpp)
+  target_link_libraries(FeatherApiHttpStreamTests PRIVATE
+    FeatherInfrastructure FeatherJson FeatherPlatform ws2_32)
+  add_test(NAME FeatherApiHttpStreamTests COMMAND FeatherApiHttpStreamTests)
+  set_tests_properties(FeatherApiHttpStreamTests PROPERTIES TIMEOUT 60)
 
   # Runs only from scripts/test-real.ps1: it calls a live remote service and
   # must not make the offline CTest suite depend on internet availability.
@@ -64,10 +80,14 @@ if(BUILD_TESTING)
     FeatherApplication FeatherInfrastructure FeatherJson FeatherPlatform)
 
   # White-box controller tests compile the UI once in the test translation unit.
-  add_executable(FeatherApiUiTests tests/ui_self_tests.cpp src/ui/environment_page.cpp resources.rc app.manifest)
+  add_executable(FeatherApiUiTests tests/ui_self_tests.cpp ${FEATHER_UI_COMPONENTS} resources.rc app.manifest)
   target_include_directories(FeatherApiUiTests PRIVATE "${PROJECT_SOURCE_DIR}")
   target_link_libraries(FeatherApiUiTests PRIVATE
     FeatherApplication FeatherInfrastructure FeatherJson FeatherPlatform comctl32 comdlg32 shlwapi)
   add_test(NAME FeatherApiUiTests COMMAND FeatherApiUiTests --test)
+  foreach(scenario locked retry recover)
+    add_test(NAME Workspace_${scenario} COMMAND FeatherApiUiTests --${scenario})
+    set_tests_properties(Workspace_${scenario} PROPERTIES TIMEOUT 15)
+  endforeach()
   set_tests_properties(FeatherApiSelfTests FeatherApiUiTests PROPERTIES TIMEOUT 60)
 endif()

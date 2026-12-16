@@ -48,7 +48,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-real.ps1 `
 
 新增 `FeatherApiLiveHttpTests.exe` 直接调用应用的 WinHTTP 实现并访问远程 httpbin，验证请求和响应真实经过网络。它不替代窗口操作，所以后续的生产 EXE 端到端测试仍会实际启动和操作 GUI。
 
-新增端到端测试运行生产 `FeatherApi.exe`，连接真实 HTTP 服务，检查界面响应及真实磁盘持久化。测试数据使用独立临时 `data.json`：测试器通过 `FEATHERAPI_DATA_PATH` 指定其路径，并在发送或保存前检查生产窗口是否读取了唯一的预置地址；隔离检查失败即停止，避免写入日常 `%LOCALAPPDATA%\FeatherApi-Win32\data.json`。`FEATHERAPI_DATA_PATH` 只用于明确指定测试数据路径，普通启动仍使用默认数据文件。
+端到端测试通过 `FEATHERAPI_DATA_PATH` 指定独立的临时 `data.json`。生产 EXE 启动后将它迁移到同目录的 `data.db`。脚本在发送或保存前检查窗口的预置地址，以 Python 标准库 sqlite3 的只读连接核对落盘内容，并检查原 JSON 未改变。隔离检查失败时立即停止，避免写入日常工作区。运行 `python -B scripts/local_e2e.py` 可用本机 HTTP 服务验证独立保存、多实例、损坏保护及 5000 个接口导入。
 
 `scripts/core_e2e.py` 在正式窗口中操作目录、接口、请求方法、查询参数、请求头、JSON 正文和用例；把编辑后的 POST 发给真实公网接口，核对服务实际收到的内容，再检查复制、移动、重命名、删除、保存和重启后的文件结果。它还对真实延迟请求执行取消和关闭标签、最小化后恢复窗口，检查应用能继续请求。`scripts/visual_e2e.py` 在可见的正式窗口上检查主要控件的边界、可见性、间距、蓝色主按钮、保存主按钮图标与文字、方法徽标、选中下划线和空状态；还会发送真实 GET，检查非空 JSON 正文的语法色、Headers 标签和正文查找高亮。它按实际显示器 DPI 保存各场景 PNG 及 `report.json` 到 `build/real-visual/`。截图供人工复核，自动断言避免使用整图逐像素相等。
 

@@ -4,7 +4,7 @@ param(
     [string]$Action = 'Build',
     [ValidateSet('Debug', 'Release')]
     [string]$Configuration = 'Release',
-    [ValidateSet('all', 'FeatherApi', 'FeatherApiSelfTests', 'FeatherApiUiTests')]
+    [ValidateSet('all', 'FeatherApi', 'FeatherApiSelfTests', 'FeatherApiUiTests', 'FeatherApiHttpStreamTests')]
     [string]$Target = 'all',
     [string]$OutputName = 'FeatherApi.exe',
     [switch]$Rebuild

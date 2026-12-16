@@ -148,7 +148,7 @@ bool validHost(const std::wstring& host) {
 
 bool commit(HWND page,Page& state,EnvironmentSettings next) {
     if(!state.persist(next)){
-        SetDlgItemTextW(page,IDC_ENV_MESSAGE,L"保存失败，请检查目录权限后重试。");
+        SetDlgItemTextW(page,IDC_ENV_MESSAGE,L"配置已变化或无法写入，请检查文件。");
         return false;
     }
     state.data=std::move(next);

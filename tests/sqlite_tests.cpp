@@ -1,0 +1,309 @@
+#include "infrastructure/sqlite_workspace.h"
+#include "platform/encoding.h"
+#include "platform/identity.h"
+#include "platform/windows.h"
+#include <winsqlite/winsqlite3.h>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+namespace fs = std::filesystem;
+using std::string;
+using std::wstring;
+
+void check(bool value, const char* label) {
+    if (!value) throw std::runtime_error(label);
+    std::cout << "PASS " << label << '\n';
+}
+
+struct Sandbox {
+    fs::path root = fs::temp_directory_path() / ("FeatherApi-db-" + newId());
+    Sandbox() {
+        if (!fs::create_directory(root)) throw std::runtime_error("create sandbox");
+    }
+    ~Sandbox() {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(root, ec)) fs::remove(entry, ec);
+        fs::remove(root, ec);
+    }
+};
+
+string read(const fs::path& file) {
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream) throw std::runtime_error("missing test file");
+    return string(std::istreambuf_iterator<char>(stream), {});
+}
+void write(const fs::path& file, const string& content) {
+    std::ofstream stream(file, std::ios::binary);
+    stream << content;
+    if (!stream) throw std::runtime_error("write fixture");
+}
+
+struct Connection {
+    sqlite3* db = nullptr;
+    explicit Connection(const fs::path& file) {
+        if (sqlite3_open_v2(toUtf8(file.wstring()).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK)
+            throw std::runtime_error("open test DB");
+    }
+    void exec(const char* sql) {
+        if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
+            throw std::runtime_error(sqlite3_errmsg(db));
+    }
+    ~Connection() { sqlite3_close(db); }
+};
+
+struct Client {
+    SqliteWorkspace store;
+    AppData data;
+    WorkspaceContent baseline;
+    explicit Client(const fs::path& file) : store(file.wstring()) {
+        auto result = store.load(data);
+        if (result != WorkspaceLoad::Loaded && result != WorkspaceLoad::Missing)
+            throw std::runtime_error("load isolated workspace");
+        baseline = WorkspaceContent::from(data);
+    }
+    ApiFolder& folder() { return *data.folders.at(0); }
+    ApiRequest& at(size_t n) { return *folder().requests.at(n); }
+    WorkspaceSave save(SaveSelection selection) {
+        auto delta = planSave(data, baseline, selection);
+        auto result = store.saveChanges(data, delta);
+        if (result == WorkspaceSave::Saved) acceptSave(baseline, delta);
+        return result;
+    }
+};
+
+const string seed = R"json({
+    "Settings":{"SidebarWidth":345,"RequestPanelHeight":404,"ActiveEnvironment":"测试",
+                "Environments":[{"Name":"测试","Host":"https://example.invalid"}]},
+    "Folders":[{"Id":"root","Name":"测试","IsExpanded":true,"Children":[{"Id":"nested","Name":"子目录",
+    "Requests":[{"Id":"child","Name":"子接口","Url":"https://example.invalid/子"}]}],
+    "Requests":[{"Id":"a","Name":"A","Method":"post","Url":"https://example.invalid/a",
+      "Headers":[{"Key":"测试","Value":"x","IsEnabled":false}],"QueryParams":[{"Key":"q","Value":"中文"}],
+      "BodyType":"Raw","BodyContent":"一\r\n二","FormFields":[{"Key":"k","Value":"v"}],
+      "Cases":[{"Id":"test","Name":"样例","ResponseRawBody":"raw\u0000body","ResponsePrettyBody":"pretty",
+      "ResponseHeaders":[{"Key":"q","Value":"v"}],"ResponseSummary":"200 OK    1 ms"},
+      {"Id":"same","Name":"text","ResponseRawBody":"only raw"}]},
+      {"Id":"b","Name":"B","Url":"https://example.invalid/b"}]}]
+})json";
+
+void migrationAndSaving() {
+    Sandbox tmp;
+    const auto json = tmp.root / L"data.json";
+    const auto db = tmp.root / L"data.db";
+    const string original = "\xef\xbb\xbf" + seed;
+    write(json, original);
+    Client first(json);
+    AppData source;
+    check(loadAppDataFromPath(json.wstring(), source) && first.baseline.matches(source) &&
+          read(json) == original && read(db).substr(0,15) == "SQLite format 3",
+          "BOM legacy JSON migrates all nested content, leaves the original unchanged");
+    check(first.data.sidebarWidth == 345 && first.data.requestPanelHeight == 404 && first.folder().expanded &&
+          first.at(0).cases[0]->responseBody.raw() == string("raw\0body", 8) &&
+          first.at(0).cases[1]->responseBody.formatted() == "only raw",
+          "layout, NUL bytes, distinct formatting and compact response fallback survive");
+    EnvironmentSettings env;
+    check(loadEnvironmentSettings(env, json.wstring()) && env.activeEnvironment == "测试" &&
+          env.environmentHosts.at("测试") == "https://example.invalid", "legacy environment becomes sidecar");
+    write(json, "{}");
+    Client other(json);
+    check(other.baseline == first.baseline, "later launches use SQLite without reimporting a changed JSON file");
+    const auto unchanged = read(db);
+    Client stale(json);
+    check(first.save({false, {"a"}, {}}) == WorkspaceSave::Saved && read(db) == unchanged &&
+          !fs::exists(tmp.root / "data.db.bak.1"), "no-op save does not write a database or rotate backups");
+
+    first.at(0).url = "changed A";
+    first.at(1).url = "draft B";
+    first.at(0).cases[0]->url = "draft case";
+    check(first.save({false, {"a"}, {}}) == WorkspaceSave::Saved && !first.baseline.matches(first.data) &&
+          fs::exists(tmp.root / "data.db.bak.1"), "first changed row commits with session backup");
+    stale.at(0).url = "attempted overwrite";
+    for (int i = 0; i < 3; ++i)
+        check(stale.save({false, {"a"}, {}}) == WorkspaceSave::Conflict &&
+              read(tmp.root / "data.db.bak.1") == unchanged && !fs::exists(tmp.root / "data.db.bak.2"),
+              "conflict retry cannot rotate away an earlier backup");
+    Client reader(json);
+    check(reader.at(0).url == "changed A" && reader.at(1).url == other.at(1).url &&
+          reader.at(0).cases[0]->url.empty(), "saving A excludes both B and A's edited case");
+    other.at(1).url = "updated independently";
+    check(other.save({false, {"b"}, {}}) == WorkspaceSave::Saved,
+          "different instances can independently commit A and B");
+    other.at(0).url = "stale";
+    other.at(1).url = "must roll back";
+    auto changes = planSave(other.data, other.baseline, {true, {}, {}});
+    std::reverse(changes.requests.begin(), changes.requests.end());
+    check(other.store.saveChanges(other.data, changes) == WorkspaceSave::Conflict &&
+          Client(json).at(1).url == "updated independently", "conflicting second row rolls back entire transaction");
+    check(first.save({false, {}, {"test"}}) == WorkspaceSave::Saved &&
+          Client(json).at(0).cases[0]->url == "draft case" && Client(json).at(1).url == "updated independently",
+          "case updates do not replay other unsaved requests");
+    check(first.save({false, {"b"}, {}}) == WorkspaceSave::Conflict, "same row conflict leaves newer data intact");
+    const auto exportPath = first.store.saveConflictCopy(first.data);
+    AppData exported;
+    check(!exportPath.empty() && loadAppDataFromPath(exportPath, exported) && WorkspaceContent::from(first.data).matches(exported),
+          "conflict export is valid legacy JSON with drafts");
+    first.folder().requests.pop_back();
+    check(first.save({true, {}, {}}) == WorkspaceSave::Conflict && Client(json).folder().requests.size() == 2,
+          "stale deletion cannot remove an independently edited request");
+    Client editor(json);
+    auto& folder = editor.folder();
+    folder.children[0]->requests.push_back(std::move(folder.requests[0]));
+    folder.requests.erase(folder.requests.begin());
+    folder.children[0]->requests.back()->cases.erase(folder.children[0]->requests.back()->cases.begin());
+    folder.name = "重命名";
+    check(editor.save({true, {}, {}}) == WorkspaceSave::Saved && editor.baseline == Client(json).baseline,
+          "rename, move and delete a case persist in order");
+    check(reader.save({false, {"a"}, {}}) == WorkspaceSave::Conflict, "stale hierarchy detected");
+    editor.data.sidebarWidth = 411;
+    editor.folder().expanded = false;
+    check(editor.store.saveLayout(editor.data) && Client(json).data.sidebarWidth == 411 &&
+          !Client(json).folder().expanded, "independent layout sidecar retained on restart");
+    check(read(json) == "{}", "no new saves leaked into the old JSON");
+}
+
+void caseColumnUpdates() {
+    Sandbox tmp;
+    const auto json = tmp.root / "data.json";
+    write(json, seed);
+    Client editor(json), stale(json);
+    // UPDATE OF fires for columns named in SET even if the value is unchanged.
+    // These guards would reject a full-row rewrite on any partial edit.
+    Connection guard(tmp.root / "data.db");
+    guard.exec(R"sql(
+        CREATE TRIGGER unchanged_payload BEFORE UPDATE OF payload ON cases
+        WHEN old.payload = new.payload BEGIN SELECT RAISE(ABORT,'redundant payload'); END;
+        CREATE TRIGGER unchanged_raw BEFORE UPDATE OF raw ON cases
+        WHEN old.raw = new.raw BEGIN SELECT RAISE(ABORT,'redundant raw'); END;
+        CREATE TRIGGER unchanged_pretty BEFORE UPDATE OF pretty ON cases
+        WHEN old.pretty = new.pretty BEGIN SELECT RAISE(ABORT,'redundant pretty'); END;
+    )sql");
+    auto& first = *editor.at(0).cases[0];
+    auto& second = *editor.at(0).cases[1];
+    const SaveSelection both{false, {}, {first.id, second.id}};
+    const auto saveAndReopen = [&](const char* label) {
+        check(editor.save(both) == WorkspaceSave::Saved && editor.baseline.matches(editor.data) &&
+              Client(json).baseline == editor.baseline, label);
+    };
+    first.name = "rename";
+    second.responseSummary = "日常测试";
+    saveAndReopen("case metadata edits omit both response columns, preserving embedded NUL and formatting");
+    stale.at(0).cases[0]->responseBody = ResponseBody("stale");
+    check(stale.save(both) == WorkspaceSave::Conflict && Client(json).baseline == editor.baseline,
+          "a stale response-only write cannot overwrite a newer metadata-only edit");
+    Client concurrent(json);
+    first.responseBody = ResponseBody(first.responseBody.raw());
+    second.responseBody = ResponseBody("raw replacement");
+    saveAndReopen("a transaction can clear formatting for one case and replace only raw on another");
+    concurrent.at(0).url = "must roll back";
+    concurrent.at(0).cases[0]->name = "stale metadata";
+    check(concurrent.save({true, {}, {}}) == WorkspaceSave::Conflict &&
+          Client(json).baseline == editor.baseline && !concurrent.baseline.matches(concurrent.data),
+          "a stale metadata-only update after a response edit rolls back earlier request writes");
+    first.responseBody = ResponseBody(first.responseBody.raw(), "distinct");
+    first.responseHeaders.clear();
+    second.responseBody = ResponseBody("other raw");
+    second.name = "second";
+    saveAndReopen("mixed edits update metadata with just the raw or formatted field");
+    first.responseBody = {};
+    second.responseBody = ResponseBody("raw", "pretty");
+    second.name = "all";
+    saveAndReopen("response removal and replacement round-trip together with distinct column sets");
+    first.responseBody = ResponseBody(string(3 * 1024 * 1024, 'a'), string(2 * 1024 * 1024, 'b'));
+    saveAndReopen("large raw and formatted responses round-trip unchanged");
+    Client otherWindow(json);
+    first.name = "new name for a large case";
+    saveAndReopen("a large case rename preserves the original response and formatting");
+    otherWindow.at(0).cases[0]->name = "stale";
+    check(otherWindow.save(both) == WorkspaceSave::Conflict && Client(json).baseline == editor.baseline,
+          "large case writes still check versions before committing");
+}
+
+void protection() {
+    Sandbox tmp;
+    const auto json = tmp.root / "new.json";
+    const auto db = tmp.root / "new.db";
+    Client first(json);
+    check(!fs::exists(json) && first.folder().requests.empty(), "new workspace starts in SQLite");
+    auto request = std::make_unique<ApiRequest>();
+    request->id = newId();
+    request->url = "https://example.invalid";
+    first.folder().requests.push_back(std::move(request));
+    {
+        Connection blocker(db);
+        blocker.exec("BEGIN IMMEDIATE");
+        check(first.save({true, {}, {}}) == WorkspaceSave::Failed && !first.baseline.matches(first.data),
+              "locked database preserves drafts for retry");
+    }
+    check(first.save({true, {}, {}}) == WorkspaceSave::Saved && Client(json).baseline == first.baseline,
+          "releasing the lock allows retry");
+    Client next(json);
+    next.at(0).name = "updated";
+    check(next.save({true, {}, {}}) == WorkspaceSave::Saved, "second session saves a new backup");
+    write(db, "broken database");
+    write(json, seed);
+    AppData loaded;
+    SqliteWorkspace damaged(json.wstring());
+    check(damaged.load(loaded) == WorkspaceLoad::Corrupt && damaged.saveChanges(loaded, {}) == WorkspaceSave::Protected &&
+          loaded.folders.empty() && read(db) == "broken database", "corrupt database never falls back to stale JSON");
+    write(db, "changed after detection");
+    check(!damaged.restoreBackup(), "changed database cannot be overwritten by recovery");
+    check(damaged.load(loaded) == WorkspaceLoad::Corrupt && damaged.restoreBackup() &&
+          Client(json).baseline == first.baseline, "last known good session backup restores prior contents");
+    fs::rename(db, tmp.root / "moved.db");
+    check(damaged.load(loaded) == WorkspaceLoad::DatabaseMissing && !fs::exists(db) &&
+          damaged.restoreBackup() && Client(json).baseline == first.baseline,
+          "missing database with backups offers recovery instead of reimporting old JSON");
+    Client earlier(json);
+    {
+        Connection newer(db);
+        newer.exec("PRAGMA user_version=999");
+    }
+    auto bytes = read(db);
+    earlier.at(0).name = "old software";
+    check(earlier.save({true, {}, {}}) == WorkspaceSave::Conflict && read(db) == bytes,
+          "schema upgrade while open blocks an old writer");
+    check(damaged.load(loaded) == WorkspaceLoad::Unsupported && !damaged.restoreBackup() &&
+          read(db) == bytes, "unknown future schema is protected");
+    const auto invalid = tmp.root / "invalid.json";
+    write(invalid, "{corrupt");
+    write(tmp.root / "invalid.json.bak.1", seed);
+    SqliteWorkspace old(invalid.wstring());
+    check(old.load(loaded) == WorkspaceLoad::Corrupt && !fs::exists(tmp.root / "invalid.db") &&
+          read(invalid) == "{corrupt", "corrupt legacy input creates no empty database");
+    check(old.restoreBackup() && old.load(loaded) == WorkspaceLoad::Loaded && loaded.folders[0]->requests.size() == 2,
+          "recover legacy backup then migrate");
+    const auto badEnv = tmp.root / "env.json";
+    write(badEnv, seed);
+    write(tmp.root / "env.json.environments.json", "{bad");
+    SqliteWorkspace migrate(badEnv.wstring());
+    check(migrate.load(loaded) == WorkspaceLoad::Unreadable && !fs::exists(tmp.root / "env.db") &&
+          read(badEnv) == seed, "unreadable environment blocks publication of partial migration");
+    const auto other = tmp.root / L"中文目录.json";
+    write(other, seed);
+    Client user(other);
+    {
+        Connection broken(tmp.root / L"中文目录.db");
+        broken.exec(R"sql(UPDATE requests SET payload='{"Id":"a"}' WHERE id='a')sql");
+    }
+    check(user.store.load(loaded) == WorkspaceLoad::Corrupt, "incomplete SQLite records never turn into blank requests");
+    write(tmp.root / "absent.db-wal", "orphan");
+    SqliteWorkspace orphan((tmp.root / "absent.json").wstring());
+    check(orphan.load(loaded) == WorkspaceLoad::Unreadable && !fs::exists(tmp.root / "absent.db"),
+          "stranded WAL blocks new database creation");
+}
+}
+
+int main() {
+    try {
+        migrationAndSaving();
+        caseColumnUpdates();
+        protection();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL " << error.what() << '\n';
+        return 1;
+    }
+}

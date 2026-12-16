@@ -1,16 +1,22 @@
 #pragma once
 
-#include "domain/models.h"
+#include "domain/save_delta.h"
+#include "infrastructure/storage.h"
 #include "platform/windows.h"
 #include <commctrl.h>
+#include <functional>
 
 // Dependencies are supplied by the executable composition root (or a test fixture).
 struct MainWindowServices {
-    bool (*loadData)(AppData&, std::wstring&);
-    bool (*saveData)(const AppData&);
-    bool (*loadEnvironments)(EnvironmentSettings&);
-    bool (*saveEnvironments)(const EnvironmentSettings&);
+    std::function<WorkspaceLoad(AppData&)> loadData;
+    std::function<WorkspaceSave(const AppData&)> saveData;
+    std::function<bool(EnvironmentSettings&)> loadEnvironments;
+    std::function<bool(const EnvironmentSettings&, const EnvironmentSettings&)> saveEnvironments;
     HRESULT (WINAPI *showTaskDialog)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+    std::function<bool(const AppData&)> saveLayout;
+    std::function<bool()> restoreBackup;
+    std::function<std::wstring(const AppData&)> saveConflictCopy;
+    std::function<WorkspaceSave(const AppData&, const SaveDelta&)> saveChanges{};
 };
 
 int runMainWindow(HINSTANCE instance, int showCommand, const MainWindowServices& services);

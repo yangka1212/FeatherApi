@@ -1,7 +1,10 @@
 #pragma once
 
 #include "domain/models.h"
+#include <bitset>
+#include <cstdint>
 #include <map>
+#include <string_view>
 #include <tuple>
 #include <cwctype>
 
@@ -24,24 +27,30 @@ struct RequestContent {
         r.name=name;r.method=method;r.url=url;r.bodyType=bodyType;r.body=body;
         r.query=query;r.headers=headers;r.formFields=formFields;
     }
-    bool operator==(const RequestContent& r) const {
+    template<class T> bool matches(const T& r) const {
         return std::tie(name,method,url,bodyType,body)==std::tie(r.name,r.method,r.url,r.bodyType,r.body) &&
             sameEntries(query,r.query)&&sameEntries(headers,r.headers)&&sameEntries(formFields,r.formFields);
     }
+    bool operator==(const RequestContent& r) const { return matches(r); }
 };
 
 struct CaseContent {
     RequestContent request;
-    std::string summary, raw, pretty;
+    std::string summary;
+    ResponseBody responseBody;
     std::vector<KeyValueEntry> headers;
     static CaseContent from(const ApiRequestCase& c) {
-        return {RequestContent::from(c),c.responseSummary,c.responseRaw,c.responsePretty,c.responseHeaders};
+        return {RequestContent::from(c),c.responseSummary,c.responseBody,c.responseHeaders};
     }
     void apply(ApiRequestCase& c) const {
-        request.apply(c);c.responseSummary=summary;c.responseRaw=raw;c.responsePretty=pretty;c.responseHeaders=headers;
+        request.apply(c);c.responseSummary=summary;c.responseBody=responseBody;c.responseHeaders=headers;
     }
     bool operator==(const CaseContent& c) const {
-        return request==c.request&&summary==c.summary&&raw==c.raw&&pretty==c.pretty&&sameEntries(headers,c.headers);
+        return request==c.request&&summary==c.summary&&responseBody==c.responseBody&&sameEntries(headers,c.headers);
+    }
+    bool matches(const ApiRequestCase& c) const {
+        return request.matches(c) && summary == c.responseSummary && responseBody == c.responseBody &&
+               sameEntries(headers, c.responseHeaders);
     }
 };
 
@@ -64,6 +73,7 @@ struct WorkspaceContent {
         for(const auto& folder:data.folders)result.add(*folder);return result;
     }
     bool operator==(const WorkspaceContent& c) const {return requests==c.requests&&cases==c.cases&&catalog==c.catalog;}
+    bool matches(const AppData& data) const;
 };
 
 struct EntryCell {int row, column;};
@@ -73,15 +83,42 @@ inline EntryCell nextEntryCell(int row,int column,int count,bool backwards) {
     return index<0||index>=count*4?EntryCell{-1,backwards?-1:1}:EntryCell{index/4,index%4+1};
 }
 
-struct ResponseMatches {
-    std::vector<size_t> positions;
-    static ResponseMatches find(std::wstring content,std::wstring query) {
-        ResponseMatches result;if(query.empty())return result;
-        for(auto& c:content)c=static_cast<wchar_t>(towlower(c));
-        for(auto& c:query)c=static_cast<wchar_t>(towlower(c));
-        for(size_t pos=content.find(query);pos!=std::wstring::npos;pos=content.find(query,pos+query.size()))result.positions.push_back(pos);
-        return result;
+// Sparse results store offsets. For dense results each bit marks a match
+// start and each block counts all matches before it, for indexed navigation.
+class MatchPositions {
+public:
+    bool empty() const { return size() == 0; }
+    size_t size() const { return blocks_.empty() ? offsets_.size() : total_; }
+    size_t front() const { return (*this)[0]; }
+    size_t back() const { return (*this)[size() - 1]; }
+    size_t operator[](size_t index) const;
+    size_t indexOf(size_t position) const;
+    void appendRange(size_t first, size_t last, std::vector<size_t>& output) const;
+    size_t allocatedBytes() const {
+        return offsets_.capacity() * sizeof(uint32_t) + blocks_.capacity() * sizeof(Block);
     }
+
+private:
+    friend struct ResponseMatches;
+    void build(std::wstring_view text, std::wstring_view query);
+    static constexpr size_t width = 512;
+    struct Block {
+        std::bitset<width> hits;
+        size_t before = 0;
+    };
+    std::vector<uint32_t> offsets_;
+    std::vector<Block> blocks_;
+    size_t total_ = 0;
+};
+
+struct ResponseMatches {
+    MatchPositions positions;
+    bool indexed() const { return indexed_; }
+    void setText(std::wstring content);
+    void search(std::wstring query);
+private:
+    std::wstring text_;
+    bool indexed_ = false;
 };
 
 int tabSelectionAfterClose(int selectedIndex, int closedIndex, int tabCountBeforeClose);

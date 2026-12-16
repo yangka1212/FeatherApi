@@ -9,7 +9,7 @@ Run on an interactive Windows desktop after building the Release executable.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import ctypes
 from ctypes import wintypes
 import json
@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -131,12 +132,47 @@ def isolated_workspace():
             shutil.rmtree(run_dir)
 
 
-def find_seeded_request(data_path: Path) -> dict:
+def read_data(data_path: Path) -> dict:
+    """Read committed SQLite rows from a separate, read-only connection."""
+    uri = data_path.with_suffix(".db").resolve().as_uri() + "?mode=ro"
+    roots = []
+    folders, requests = {}, {}
     try:
-        data = json.loads(data_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise E2EFailure(f"无法读取生产程序写出的隔离数据文件: {error}") from error
-    for folder in data.get("Folders", []):
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute("""
+                SELECT c.kind, c.id, c.parent, c.name, c.expanded, r.payload, k.payload, k.raw, k.pretty
+                  FROM catalog c
+                  LEFT JOIN requests r ON c.kind = 'request' AND r.id = c.id
+                  LEFT JOIN cases k ON c.kind = 'case' AND k.id = c.id
+                 ORDER BY c.position
+            """)
+            for kind, key, parent, name, expanded, request, case, raw, pretty in rows:
+                if kind == "folder":
+                    folder = {"Id": key, "Name": name, "IsExpanded": bool(expanded),
+                              "Children": [], "Requests": []}
+                    (folders[parent]["Children"] if parent else roots).append(folder)
+                    folders[key] = folder
+                elif kind == "request":
+                    item = json.loads(request)
+                    require(item["Id"] == key, "SQLite 中的接口 ID 与目录不一致")
+                    item["Cases"] = []
+                    folders[parent]["Requests"].append(item)
+                    requests[key] = item
+                elif kind == "case":
+                    item = json.loads(case)
+                    require(item["Id"] == key, "SQLite 中的用例 ID 与目录不一致")
+                    item["ResponseRawBody"] = (raw or b"").decode("utf-8")
+                    item["ResponsePrettyBody"] = (pretty or raw or b"").decode("utf-8")
+                    requests[parent]["Cases"].append(item)
+                else:
+                    raise E2EFailure(f"未知的 SQLite 目录节点类型 {kind!r}")
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+        raise E2EFailure(f"无法读取隔离的 SQLite 工作区: {error}") from error
+    return {"Folders": roots}
+
+
+def find_seeded_request(data_path: Path) -> dict:
+    for folder in read_data(data_path)["Folders"]:
         for request in folder.get("Requests", []):
             if request.get("Id") == REQUEST_ID:
                 return request
@@ -360,20 +396,22 @@ def run(args: argparse.Namespace) -> None:
     with isolated_workspace() as temporary:
         data_path = temporary / "data.json"
         seed_data(data_path)
+        original_json = data_path.read_bytes()
         process = None
         window = None
         try:
             process, window = launch(exe, data_path, args.startup_timeout)
             require_isolated_workspace(window, data_path)
             require(window.text(IDC_URL) == SEED_URL, "首次启动未加载预置的独立测试数据")
-            report("PASS 生产 EXE 从独立真实数据文件启动")
+            require(data_path.read_bytes() == original_json, "首次迁移时修改了原有 JSON")
+            report("PASS 生产 EXE 将旧 JSON 迁入 SQLite，保留原文件")
 
             window.set_text(IDC_URL, args.url)
             require(window.text(IDC_URL) == args.url, "UI 未保留通过真实控件输入的 URL")
             window.click(IDC_SEND)
             good_body = wait_http(window, process, args.expected_status,
                                   args.expected_body_fragment, args.request_timeout)
-            report(f"PASS 真实公共 API 返回 HTTP {args.expected_status}，GUI 显示预期正文")
+            report(f"PASS HTTP {args.expected_status}，GUI 显示预期正文")
             check_response_find(window, good_body)
             report("PASS GUI 在真实响应正文中查找并定位文字")
 
@@ -394,10 +432,31 @@ def run(args: argparse.Namespace) -> None:
             saved = find_seeded_request(data_path)
             require(saved.get("Method") == "GET" and urls_equivalent(persisted_url(saved), args.url),
                     f"真实文件保存的请求与 UI 不一致: {persisted_url(saved)!r}")
-            report("PASS 生产存储将 GUI 编辑保存到独立真实数据文件")
+            report("PASS 生产存储将 GUI 编辑提交到独立 SQLite 数据库")
             stop(process, window, args.shutdown_timeout)
             process = None
             report("PASS 生产程序正常关闭")
+
+            # Keep an older, unedited window open while another instance commits.
+            stale_process, stale_window = launch(exe, data_path, args.startup_timeout)
+            try:
+                require_isolated_workspace(stale_window, data_path)
+                process, window = launch(exe, data_path, args.startup_timeout)
+                require_isolated_workspace(window, data_path)
+                new_url = "https://example.invalid/newer-instance"
+                window.set_text(IDC_URL, new_url)
+                window.click(IDC_SAVE)
+                require(persisted_url(find_seeded_request(data_path)) == new_url, "另一个实例保存失败")
+                stop(stale_process, stale_window, args.shutdown_timeout)
+                require(persisted_url(find_seeded_request(data_path)) == new_url,
+                        "旧窗口退出覆盖了另一个实例的更改")
+                window.set_text(IDC_URL, args.url)
+                window.click(IDC_SAVE)
+                stop(process, window, args.shutdown_timeout)
+                process = None
+                report("PASS 两个生产实例共享工作区，旧窗口退出保留最新数据")
+            finally:
+                force_stop(stale_process)
 
             process, window = launch(exe, data_path, args.startup_timeout)
             require_isolated_workspace(window, data_path)
@@ -420,6 +479,7 @@ def run(args: argparse.Namespace) -> None:
 
             stop(process, window, args.shutdown_timeout)
             process = None
+            require(data_path.read_bytes() == original_json, "提交 SQLite 修改后意外改写旧 JSON")
             corrupt_path = temporary / "corrupt.json"
             corrupt_bytes = b"{bad json from real file"
             corrupt_path.write_bytes(corrupt_bytes)
@@ -431,6 +491,9 @@ def run(args: argparse.Namespace) -> None:
             report("PASS 损坏的真实 JSON 文件触发原样备份并启动空工作区")
             stop(process, window, args.shutdown_timeout)
             process = None
+            require(corrupt_path.read_bytes() == corrupt_bytes, "退出时覆盖了损坏的工作区原件")
+            require(not corrupt_path.with_suffix(".db").exists(), "损坏的 JSON 迁移产生了空数据库")
+            report("PASS 关闭受保护的工作区后原文件逐字节保持不变")
             report("PASS 所有真实端到端场景完成")
         finally:
             force_stop(process)

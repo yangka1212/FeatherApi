@@ -4,6 +4,7 @@
 #include <memory>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct KeyValueEntry {
@@ -12,6 +13,34 @@ struct KeyValueEntry {
     std::string value;
     std::string type;
     std::string description;
+};
+
+// A saved case, its editing tab and the undo baseline can share the same
+// immutable payload. Replacing a response never mutates an older snapshot.
+class ResponseBody {
+public:
+    ResponseBody() = default;
+    explicit ResponseBody(std::string raw, std::string formatted = {}) {
+        if (raw.empty() && formatted.empty()) return;
+        if (formatted == raw) formatted = std::string{};
+        data_ = std::make_shared<const Text>(Text{std::move(raw), std::move(formatted)});
+    }
+
+    const std::string& raw() const { return text().raw; }
+    const std::string& formatted() const { return hasFormatting() ? text().formatted : raw(); }
+    bool hasFormatting() const { return !text().formatted.empty(); }
+    bool operator==(const ResponseBody& other) const {
+        return data_ == other.data_ ||
+               (raw() == other.raw() && text().formatted == other.text().formatted);
+    }
+
+private:
+    struct Text { std::string raw, formatted; };
+    std::shared_ptr<const Text> data_;
+    const Text& text() const {
+        static const Text empty;
+        return data_ ? *data_ : empty;
+    }
 };
 
 struct ApiRequestCase {
@@ -25,8 +54,7 @@ struct ApiRequestCase {
     std::string body;
     std::vector<KeyValueEntry> formFields;
     std::string responseSummary;
-    std::string responseRaw;
-    std::string responsePretty;
+    ResponseBody responseBody;
     std::vector<KeyValueEntry> responseHeaders;
 };
 

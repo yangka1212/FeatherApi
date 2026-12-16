@@ -26,9 +26,9 @@ FeatherApi is an ultra-lightweight API debugging tool for Windows.
 | Core language | C++17 |
 | UI technology | **Native Windows Win32 API + Common Controls** |
 | HTTP implementation | Windows WinHTTP |
+| Workspace | Windows built-in SQLite (winsqlite3.dll) |
 | Third-party runtime | No Electron / No .NET Runtime required |
-| Package size | **v2.0.0: ZIP approximately 527 KiB; EXE approximately 915 KiB** |
-| Idle memory usage | **Approximately 18.9 MB** |
+| x64 Release size | v3.3.0 unsigned build, approximately 615 KiB ZIP and 1121.5 KiB EXE |
 
 FeatherApi stays lightweight by relying only on Windows system components, so no additional dependencies are required.
 
@@ -56,11 +56,15 @@ See the [real scenario test guide](docs/real-testing.md) (Chinese) for scope, re
 
 ## Data Location
 
-The default data file is located at:
+On Windows 10 and 11, FeatherApi uses the system SQLite library and stores the workspace in
 
 ```text
-%LOCALAPPDATA%\FeatherApi-Win32\data.json
+%LOCALAPPDATA%\FeatherApi-Win32\data.db
 ```
+
+Close older versions and back up the workspace folder before upgrading. Version 3.3.0 opens existing 3.2.0 databases directly. If the folder contains only a legacy `data.json`, the app imports it and preserves the original. Subsequent changes to the database and the old JSON file do not sync.
+
+Ctrl+S saves the current request or case and pending catalog changes. Other tabs keep their drafts. Ctrl+Shift+S saves all changes.
 
 ## License
 

@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <thread>
 #include <chrono>
 
@@ -23,6 +24,318 @@ int failures=0;
 void check(bool condition,const char* name) {
     if(condition)std::cout<<"PASS  "<<name<<"\n";
     else { std::cout<<"FAIL  "<<name<<"\n";++failures; }
+}
+
+std::string fileBytes(const std::filesystem::path& path) {
+    std::ifstream input(path,std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input),{});
+}
+
+void testResponseMatches() {
+    ResponseMatches matches;
+    const auto& hits = matches.positions;
+    matches.setText(L"中文 Foo foo");
+    matches.search(L"FOO");
+    check(hits.size() == 2 && hits.front() == 3 && hits.back() == 7,
+          "response matching is Unicode-positioned and case-insensitive");
+    matches.search(L"");
+    check(hits.empty(), "empty query resets matches");
+    matches.search(L"z");
+    check(hits.empty(), "missing query returns no matches");
+
+    const size_t length = 128 * 1024 + 3;
+    matches.setText(std::wstring(length, L'A') + L"\r尾");
+    matches.search(L"a");
+    check(hits.size() == length && hits.front() == 0 && hits.back() == length - 1 &&
+          hits.indexOf(512) == 512 && hits.indexOf(length) == std::wstring::npos &&
+          hits.indexOf(std::wstring::npos) == std::wstring::npos && hits.allocatedBytes() < length / 4,
+          "dense search keeps all positions in a compact index, including the final partial block");
+    std::vector<size_t> visible;
+    hits.appendRange(65534, 65537, visible);
+    check(visible == std::vector<size_t>({65534,65535,65536,65537}),
+          "dense viewport includes both edges across block and 64K boundaries");
+    matches.search(L"\r尾");
+    visible.clear();
+    hits.appendRange(length - 1, length, visible);
+    check(visible == std::vector<size_t>({length}) && hits.indexOf(length) == 0 &&
+          hits.indexOf(0) == std::wstring::npos && hits.allocatedBytes() == sizeof(uint32_t),
+          "sparse search keeps Rich Edit paragraph offsets and releases the old bitmap");
+    matches.search(L"none");
+    check(hits.empty() && hits.allocatedBytes() == 0, "an unmatched query releases all position storage");
+
+    // Leading, internal and trailing empty blocks share counts with their neighbors.
+    const std::wstring text = std::wstring(513,L'.') + std::wstring(1025,L'x') +
+                              std::wstring(1536,L'.') + std::wstring(513,L'x') + std::wstring(1024,L'.');
+    matches.setText(text);
+    matches.search(L"Xx");
+    std::vector<size_t> expected;
+    for (size_t pos = text.find(L"xx"); pos != std::wstring::npos; pos = text.find(L"xx", pos + 2))
+        expected.push_back(pos);
+    bool navigate = hits.size() == expected.size();
+    for (size_t i = 0; navigate && i < expected.size(); ++i)
+        navigate = hits[i] == expected[i] && hits.indexOf(expected[i]) == i &&
+                   hits.indexOf(expected[i] + 1) == std::wstring::npos;
+    visible.clear();
+    hits.appendRange(0, std::wstring::npos, visible);
+    check(navigate && visible == expected,
+          "dense multi-character navigation and highlights preserve non-overlap across empty blocks");
+    matches.setText(L"");
+    check(hits.empty() && hits.allocatedBytes() == 0, "replacing the response releases dense search storage");
+}
+
+void testCompactResponses(const std::filesystem::path& root) {
+    const auto path = root / L"responses.json";
+    const std::string text = "中文" + std::string(64 * 1024, 'x') + "\"\\\n\r\t\b\f" + std::string("\0\1", 2);
+    const std::string formatted = "formatted\r\n" + text;
+    const ResponseBody raw(text, text);
+    check(!raw.hasFormatting() && &raw.raw() == &raw.formatted(), "equal response views share one string");
+    ApiRequestCase item;
+    item.responseBody = raw;
+    const auto baseline = CaseContent::from(item);
+    item.responseBody = ResponseBody(text, formatted);
+    check(!baseline.matches(item) && &baseline.responseBody.raw() == &raw.raw(),
+          "a new formatted view cannot change the shared baseline");
+    baseline.apply(item);
+    check(baseline.matches(item) && item.responseBody.formatted() == text,
+          "discard restores the previous immutable response");
+
+    AppData data;
+    auto folder = std::make_unique<ApiFolder>();
+    folder->id = "folder";
+    auto request = std::make_unique<ApiRequest>();
+    request->id = "request";
+    item.id = "case";
+    request->cases.push_back(std::make_unique<ApiRequestCase>(item));
+    folder->requests.push_back(std::move(request));
+    data.folders.push_back(std::move(folder));
+    check(saveAppDataToPath(data, path.wstring()) && std::filesystem::file_size(path) < text.size() + 1024 &&
+          fileBytes(path).find("ResponsePrettyBody") == std::string::npos,
+          "raw-only response is serialized once, including escaped controls");
+    AppData reloaded;
+    check(loadAppDataFromPath(path.wstring(), reloaded) && WorkspaceContent::from(data).matches(reloaded),
+          "compact response round-trips without changing either view");
+    data.folders[0]->requests[0]->cases[0]->responseBody = ResponseBody(text, formatted);
+    check(saveAppDataToPath(data, path.wstring()) && loadAppDataFromPath(path.wstring(), reloaded) &&
+          WorkspaceContent::from(data).matches(reloaded), "distinct formatted content round-trips byte for byte");
+    std::ofstream(path, std::ios::binary) << R"({"Folders":[{"Id":"f","Requests":[
+        {"Id":"r","Cases":[{"Id":"c","ResponseRawBody":"old","ResponsePrettyBody":"old"}]},
+        {"Id":"r","Name":"duplicate","Cases":[{"Id":"c","ResponsePrettyBody":"pretty only"}]}]},
+        {"Id":"f"}]})";
+    if (!loadAppDataFromPath(path.wstring(), reloaded)) {
+        check(false, "read legacy duplicate fixture");
+        return;
+    }
+    const auto& requests = reloaded.folders[0]->requests;
+    const auto& first = *requests[0]->cases[0];
+    const auto& second = *requests[1]->cases[0];
+    check(first.responseBody.formatted() == "old" && !first.responseBody.hasFormatting() &&
+          second.responseBody.raw().empty() && second.responseBody.formatted() == "pretty only",
+          "legacy duplicated and formatted-only response fields load correctly");
+    check(first.id == "c" && first.id != second.id && requests[0]->id == "r" && requests[1]->id != "r" &&
+          reloaded.folders[1]->id != "f" && WorkspaceContent::from(reloaded).matches(reloaded),
+          "duplicate legacy IDs do not alias another request, case or folder baseline");
+}
+
+void testLargeWorkspace() {
+    AppData data;
+    data.folders.push_back(std::make_unique<ApiFolder>());
+    auto& folder = *data.folders.front();
+    folder.id = "top";
+    for (int i = 0; i < 10000; ++i) {
+        auto request = std::make_unique<ApiRequest>();
+        request->id = std::to_string(i);
+        request->url = "/items/" + request->id;
+        folder.requests.push_back(std::move(request));
+    }
+    const auto saved = WorkspaceContent::from(data);
+    folder.expanded = true;
+    check(saved.matches(data), "10k request workspace ignores layout-only changes");
+    folder.requests.back()->headers.push_back({false, "key", "value", "string", "description"});
+    check(!saved.matches(data), "last unopened request edit is detected without a second snapshot");
+    folder.requests.back()->headers.clear();
+    std::swap(folder.requests.front(), folder.requests.back());
+    check(!saved.matches(data), "request order remains part of the saved baseline");
+    std::swap(folder.requests.front(), folder.requests.back());
+    data.folders.push_back(std::make_unique<ApiFolder>());
+    check(!saved.matches(data), "trailing folders are detected");
+    data.folders.pop_back();
+    check(saved.matches(data), "reverting changes restores the clean baseline");
+    folder.requests.pop_back();
+    check(!saved.matches(data), "removed requests are detected");
+}
+
+void testWorkspaceWrites(const std::filesystem::path& root) {
+    const auto path=root/L"writers.json";
+    WorkspaceStore writer(path.wstring()),other(path.wstring());
+    AppData data,draft;
+    check(writer.load(data)==WorkspaceLoad::Missing&&other.load(draft)==WorkspaceLoad::Missing,
+          "two first launches both see a missing workspace");
+    auto folder=std::make_unique<ApiFolder>();
+    folder->id="folder";folder->name="first";
+    folder->requests.push_back(std::make_unique<ApiRequest>());
+    folder->requests.front()->id="request";
+    data.folders.clear();data.folders.push_back(std::move(folder));
+    check(writer.save(data)==WorkspaceSave::Saved,"first launch creates the workspace");
+    const auto first=fileBytes(path);
+    check(!first.empty()&&other.save(draft)==WorkspaceSave::Conflict&&fileBytes(path)==first,
+          "a second first launch cannot overwrite the new workspace");
+
+    const bool loaded=other.load(draft)==WorkspaceLoad::Loaded&&draft.folders.size()==1;
+    check(loaded,"the second instance can reload the newly created workspace");
+    if(!loaded)return;
+    draft.folders.front()->name="stale";
+    data.folders.front()->name="second";
+    check(writer.save(data)==WorkspaceSave::Saved,"the original writer can advance its saved version");
+    const auto second=fileBytes(path);
+    check(second!=first&&other.save(draft)==WorkspaceSave::Conflict&&fileBytes(path)==second,
+          "saving stale edits preserves the other instance's changes");
+    const auto copyPath=other.saveConflictCopy(draft);
+    AppData copy;
+    check(!copyPath.empty()&&loadAppDataFromPath(copyPath,copy)&&copy.folders.front()->name=="stale"&&
+          fileBytes(path)==second,"a conflict copy captures the draft without changing the newer workspace");
+    {
+        const auto guard=path.wstring()+L".lock";
+        const auto lock=CreateFileW(guard.c_str(),GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+        check(lock!=INVALID_HANDLE_VALUE&&writer.save(data)==WorkspaceSave::Failed&&fileBytes(path)==second,
+              "a competing writer cannot enter the revision check and replace sequence");
+        if(lock!=INVALID_HANDLE_VALUE)CloseHandle(lock);
+    }
+
+    HANDLE locked=CreateFileW(path.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+    check(locked!=INVALID_HANDLE_VALUE,"workspace can be locked against reads");
+    if(locked!=INVALID_HANDLE_VALUE){
+        WorkspaceStore blocked(path.wstring());
+        AppData empty;
+        check(blocked.load(empty)==WorkspaceLoad::Unreadable,"a sharing violation is not a first launch");
+        CloseHandle(locked);
+        check(blocked.save(empty)==WorkspaceSave::Protected&&!blocked.restoreBackup()&&fileBytes(path)==second,
+              "releasing the read lock does not authorize saving or restoring an unreadable workspace");
+    }
+
+    data.sidebarWidth=284;data.requestPanelHeight=390;data.requestPanelHeightManual=true;
+    data.folders.front()->expanded=true;data.folders.front()->name="unsaved";
+    check(writer.saveLayout(data)&&std::filesystem::exists(path.wstring()+L".layout.json")&&fileBytes(path)==second,
+          "layout changes leave the workspace byte-for-byte intact");
+    WorkspaceStore reopened(path.wstring());
+    AppData layout;
+    check(reopened.load(layout)==WorkspaceLoad::Loaded&&layout.sidebarWidth==284&&
+          layout.requestPanelHeight==390&&layout.requestPanelHeightManual&&layout.folders.size()==1&&
+          layout.folders.front()->expanded&&layout.folders.front()->name=="second",
+          "reopening applies layout and folder expansion without committing a draft");
+
+    const auto backup=path.wstring()+L".bak.1";
+    locked=CreateFileW(backup.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);
+    check(locked!=INVALID_HANDLE_VALUE,"the latest backup can be locked against replacement");
+    if(locked!=INVALID_HANDLE_VALUE){
+        const auto result=writer.save(data);
+        CloseHandle(locked);
+        check(result==WorkspaceSave::BackupFailed&&fileBytes(path)==second&&fileBytes(backup)==first,
+              "a failed backup leaves both the workspace and its latest backup intact");
+        check(writer.save(data)==WorkspaceSave::Saved&&fileBytes(backup)==second,
+              "the same writer can retry after the backup lock is released");
+    }
+}
+
+void testWorkspaceRecovery(const std::filesystem::path& root) {
+    const auto path=root/L"recovery.json";
+    const auto backup=[&](int index){return std::filesystem::path(path.wstring()+L".bak."+std::to_wstring(index));};
+    WorkspaceStore writer(path.wstring());
+    AppData data;
+    check(writer.load(data)==WorkspaceLoad::Missing,"backup rotation starts with a new workspace");
+    data.folders.clear();data.folders.push_back(std::make_unique<ApiFolder>());
+    data.folders.front()->id="history";
+    std::vector<std::string> versions;
+    for(int version=1;version<=5;++version){
+        data.folders.front()->name="version "+std::to_string(version);
+        if(writer.save(data)!=WorkspaceSave::Saved){check(false,"writing five successive versions");return;}
+        versions.push_back(fileBytes(path));
+    }
+    check(fileBytes(backup(1))==versions[3]&&fileBytes(backup(2))==versions[2]&&
+          fileBytes(backup(3))==versions[1]&&!std::filesystem::exists(backup(4)),
+          "rotation keeps only the three previous versions in newest-first order");
+    check(!writer.restoreBackup()&&fileBytes(path)==versions[4],"a healthy workspace rejects recovery");
+
+    const std::string corrupt="{bad json\r\n";
+    std::ofstream(path,std::ios::binary)<<corrupt;
+    std::ofstream(backup(1),std::ios::binary)<<R"({"Folders":[{"Requests":{"unreadable":1}}]})";
+    WorkspaceStore recovery(path.wstring());
+    AppData recovered;
+    check(recovery.load(recovered)==WorkspaceLoad::Corrupt&&recovery.save(recovered)==WorkspaceSave::Protected&&
+          fileBytes(path)==corrupt,"corrupt workspaces reject ordinary saves");
+    std::vector<std::filesystem::path> copies;
+    for(const auto& entry:std::filesystem::directory_iterator(root))
+        if(entry.path().filename().wstring().find(L"recovery.json.corrupt-")==0)copies.push_back(entry.path());
+    check(copies.size()==1&&fileBytes(copies.front())==corrupt,"corruption creates one byte-exact diagnostic copy");
+    WorkspaceStore concurrent(path.wstring());
+    AppData other;
+    check(concurrent.load(other)==WorkspaceLoad::Corrupt,"another instance observes the same damage");
+    check(recovery.restoreBackup()&&recovery.load(recovered)==WorkspaceLoad::Loaded&&recovered.folders.size()==1&&
+          recovered.folders.front()->name=="version 3"&&fileBytes(path)==versions[2],
+          "recovery skips a broken newest backup and restores the next valid version");
+    check(!concurrent.restoreBackup()&&fileBytes(path)==versions[2],
+          "a stale recovery cannot replace a workspace already repaired elsewhere");
+    const auto removed=root/L"removed.json";
+    std::ofstream(removed,std::ios::binary)<<versions[2];
+    WorkspaceStore deleted(removed.wstring());
+    check(deleted.load(other)==WorkspaceLoad::Loaded&&std::filesystem::remove(removed)&&
+          deleted.save(other)==WorkspaceSave::Conflict&&!std::filesystem::exists(removed),
+          "external removal is not mistaken for permission to re-create the workspace");
+}
+
+void testOpenApiPlan() {
+    OpenApiImportPlan plan;
+    std::wstring error;
+    const auto document=R"({"openapi":"3.0.1","paths":{
+        "/User":{"get":{"summary":"First","tags":[" A ","a","B"]}},
+        "/user":{"GET":{"summary":"Second","tags":["A","b","C"]}}
+    }})";
+    check(prepareOpenApiImport(document,plan,error,"https://api.test/openapi.json"),
+          "an OpenAPI plan can be prepared without a target");
+    ApiFolder target;
+    auto preview=previewOpenApiImport(target,plan);
+    check(preview.added==3&&!preview.skipped&&target.children.empty()&&target.requests.empty(),
+          "preview deduplicates within each tag and leaves the target untouched");
+
+    auto folder=std::make_unique<ApiFolder>();folder->id="local";folder->name="a";
+    for(const auto& suffix:{"/User","/User","/user"}){
+        auto request=std::make_unique<ApiRequest>();request->method="get";request->name="local";
+        request->url=std::string("https://api.test")+suffix;
+        folder->requests.push_back(std::move(request));
+    }
+    target.children.push_back(std::move(folder));
+    auto applied=applyOpenApiImport(target,plan,false);
+    check(applied.skipped==1&&applied.added==2&&target.children.size()==3,
+          "apply checks the current target when conflicts appeared after preview");
+    if(target.children.size()!=3)return;
+    auto& a=target.children[0]->requests;
+    const auto& b=target.children[1]->requests;
+    const auto& c=target.children[2]->requests;
+    check(a.size()==3&&a[0]->name=="local"&&b.size()==1&&b[0]->name=="First"&&
+          c.size()==1&&c[0]->name=="Second"&&target.children[1]->name=="B"&&target.children[2]->name=="C",
+          "the first operation wins per tag and groups follow document order");
+    if(a.size()!=3||b.empty())return;
+    const auto identity=b[0]->id;
+    a.erase(a.begin(),a.begin()+2);
+    preview=previewOpenApiImport(target,plan);
+    applied=applyOpenApiImport(target,plan,true);
+    check(preview.skipped==2&&preview.added==1&&applied.overwritten==2&&applied.added==1&&
+          b[0]->id==identity&&a.size()==2&&a[0]->name=="local"&&a[1]->url=="https://api.test/User",
+          "the reusable plan matches existing methods case-insensitively but URLs exactly");
+
+    std::atomic<bool> cancelled=true;
+    check(!prepareOpenApiImport(document,plan,error,{},&cancelled)&&!previewOpenApiImport(target,plan).added&&
+          !previewOpenApiImport(target,plan).skipped,"cancelled preparation leaves no stale operations");
+    check(!prepareOpenApiImport("{",plan,error)&&!error.empty(),"malformed input reports an error during preparation");
+
+    std::string large=R"({"openapi":"3.0.1","paths":{"/first":{"get":{}})";
+    for(int i=0;i<1000;++i)large+=",\"/p"+std::to_string(i)+"\":{\"get\":{}}";
+    large+=R"(,"/First":{"post":{}},"/\u0066irst":{"put":{}},"/p999":{"patch":{}}}})";
+    ApiFolder many;
+    OpenApiImportSummary summary;
+    check(importOpenApiJson(many,large,false,summary,error)&&summary.added==1002&&many.requests.size()==1002&&
+          many.requests[0]->method=="PUT"&&many.requests[1]->url=="/p0"&&
+          many.requests[1000]->method=="PATCH"&&many.requests.back()->url=="/First",
+          "large JSON objects retain exact key casing, original positions and last duplicate values");
 }
 
 struct LoopbackExchange {
@@ -103,8 +416,7 @@ int main() {
     baseline.apply(*restored);restored->query[0].description="changed";check(!(baseline==RequestContent::from(*restored)),"dirty comparison includes metadata");
     check(nextEntryCell(0,4,2,false).row==1&&nextEntryCell(1,1,2,true).column==4,"grid navigation crosses row boundaries");
     check(nextEntryCell(0,1,2,true).row==-1&&nextEntryCell(1,4,2,false).row==-1,"grid navigation leaves at both boundaries");
-    check(ResponseMatches::find(L"中文 Foo foo",L"FOO").positions==std::vector<size_t>({3,7}),"response matching is Unicode-positioned and case-insensitive");
-    check(ResponseMatches::find(L"abc",L"").positions.empty()&&ResponseMatches::find(L"abc",L"z").positions.empty(),"empty and missing queries return no matches");
+    testResponseMatches();
     check(tabSelectionAfterClose(2,0,4)==1,"closing a tab before the selection preserves the selected tab");
     check(tabSelectionAfterClose(1,3,4)==1,"closing a tab after the selection preserves the selected tab");
     check(tabSelectionAfterClose(1,1,4)==1,"closing the selected tab selects the tab now at its position");
@@ -130,6 +442,13 @@ int main() {
     check(saveEnvironmentSettings(stored,dataPath.wstring()),"environment save succeeds while workspace is locked");
     EnvironmentSettings diskEnvironments;
     check(loadEnvironmentSettings(diskEnvironments,dataPath.wstring())&&diskEnvironments.environmentHosts==stored.environmentHosts&&diskEnvironments.activeEnvironment=="QA","standalone environments restore hosts and selection");
+    auto changedEnv=diskEnvironments;
+    changedEnv.environmentHosts["QA"]="https://updated.test";
+    EnvironmentSettings readback;
+    check(saveEnvironmentSettings(changedEnv,dataPath.wstring(),&diskEnvironments)&&
+          !saveEnvironmentSettings(EnvironmentSettings{},dataPath.wstring(),&diskEnvironments)&&
+          loadEnvironmentSettings(readback,dataPath.wstring())&&readback.environmentHosts==changedEnv.environmentHosts,
+          "stale environment edits cannot replace changes saved by another instance");
     auto legacyPath=tempRoot/L"legacy.json";
     {std::ofstream legacy(legacyPath);legacy<<R"({"Settings":{"Environments":[{"Name":"old","Host":"http://old.test"}],"ActiveEnvironment":"old"}})";}
     AppData legacyWorkspace;check(loadAppDataFromPath(legacyPath.wstring(),legacyWorkspace)&&loadEnvironmentSettings(legacyWorkspace,legacyPath.wstring())&&legacyWorkspace.activeEnvironment=="old","legacyWorkspace settings migrate on first load");
@@ -149,8 +468,13 @@ int main() {
     check(storageCasing.sidebarWidth==300&&storageCasing.folders[0]->requests[0]->bodyType=="None"&&!storageCasing.folders[0]->requests[0]->query[0].enabled,"storage property casing and blank body type normalize like WPF");
     auto emptyPath=tempRoot/L"empty.json";{std::ofstream empty(emptyPath,std::ios::binary);empty<<R"({"Folders":[]})";}
     AppData empty;check(loadAppDataFromPath(emptyPath.wstring(),empty)&&empty.folders.size()==1&&empty.folders[0]->name=="默认目录","storage normalizes empty catalogs");
+    testWorkspaceWrites(tempRoot);
+    testWorkspaceRecovery(tempRoot);
+    testCompactResponses(tempRoot);
+    testLargeWorkspace();
     std::error_code cleanupError;std::filesystem::remove_all(tempRoot,cleanupError);
 
+    testOpenApiPlan();
     const std::string openApi=R"({
       "openapi":"3.0.1",
       "servers":[{"url":"https://api.example.com"}],

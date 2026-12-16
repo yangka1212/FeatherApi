@@ -8,7 +8,9 @@
 #include <sstream>
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
+#include <memory>
+#include <string_view>
+#include <limits>
 
 using std::string;
 using std::wstring;
@@ -44,7 +46,7 @@ wstring normalizedHttpError(DWORD code) {
     case ERROR_WINHTTP_NAME_NOT_RESOLVED:return L"无法解析服务器地址，请检查域名是否填写正确。";
     case ERROR_WINHTTP_CANNOT_CONNECT:return L"服务器拒绝连接，请检查接口地址或目标服务是否已启动。";
     case ERROR_WINHTTP_CONNECTION_ERROR:return L"无法连接到服务器，请检查网络连接。";
-    case ERROR_WINHTTP_TIMEOUT:return L"连接服务器超时。";
+    case ERROR_WINHTTP_TIMEOUT:return L"请求超时，请检查网络或稍后重试。";
     case ERROR_WINHTTP_SECURE_FAILURE:return L"安全连接失败，目标服务器的 HTTPS 证书可能无效或不受信任。";
     default:return L"请求连接失败："+errorText(code);
     }
@@ -69,9 +71,15 @@ string windowsLineEndings(const string& value) {
     return result;
 }
 
-string formatResponseBody(const string& body,const std::vector<KeyValueEntry>& headers) {
-    if(body.empty())return {};
-    return isJsonContentType(headerValue(headers,"Content-Type"))?windowsLineEndings(prettyJson(body)):body;
+void formatResponseBody(HttpResult& result, ResponseMode mode) {
+    if (mode == ResponseMode::RawOnly || result.rawBody.empty()) return;
+    if (result.rawBody.size() <= 2 * 1024 * 1024 && isJsonContentType(headerValue(result.headers, "Content-Type"))) {
+        auto formatted = windowsLineEndings(prettyJson(result.rawBody));
+        if (mode == ResponseMode::Full || formatted != result.rawBody) result.prettyBody = std::move(formatted);
+    }
+    if (result.prettyBody.empty() && (mode == ResponseMode::Full || result.truncated))
+        result.prettyBody = result.rawBody;
+    if (result.truncated) result.prettyBody += "\r\n\r\n[响应超过 5 MB，内容已截断]";
 }
 
 wstring decodeBody(const string& bytes,const std::vector<KeyValueEntry>& headers) {
@@ -106,6 +114,26 @@ std::vector<KeyValueEntry> parseHeaders(const wstring& raw) {
 }
 }
 
+HttpTimeouts HttpTimeouts::fromEnvironment() {
+    auto milliseconds = [](const wchar_t* name, int fallback) {
+        wchar_t text[11]{};
+        const DWORD count = GetEnvironmentVariableW(name, text, 11);
+        if (!count || count >= 11) return fallback;
+        long long value = 0;
+        for (DWORD i = 0; i < count; ++i) {
+            if (text[i] < L'0' || text[i] > L'9') return fallback;
+            value = value * 10 + (text[i] - L'0');
+        }
+        return value > 0 && value <= std::numeric_limits<int>::max() ? static_cast<int>(value) : fallback;
+    };
+    HttpTimeouts limits;
+    limits.resolveMs = milliseconds(L"FEATHERAPI_RESOLVE_TIMEOUT_MS", limits.resolveMs);
+    limits.connectMs = milliseconds(L"FEATHERAPI_CONNECT_TIMEOUT_MS", limits.connectMs);
+    limits.sendMs = milliseconds(L"FEATHERAPI_SEND_TIMEOUT_MS", limits.sendMs);
+    limits.receiveMs = milliseconds(L"FEATHERAPI_RECEIVE_TIMEOUT_MS", limits.receiveMs);
+    return limits;
+}
+
 string buildRequestUrl(const RequestSnapshot& input) {
     string result=trimAscii(input.url),fragment;auto fragmentAt=result.find('#');if(fragmentAt!=string::npos){fragment=result.substr(fragmentAt);result.resize(fragmentAt);}
     for(const auto& entry:input.query)if(entry.enabled&&!trimAscii(entry.key).empty()){
@@ -116,19 +144,175 @@ string buildRequestUrl(const RequestSnapshot& input) {
 string buildFormBody(const std::vector<KeyValueEntry>& fields) {
     string body;for(const auto& entry:fields)if(entry.enabled&&!trimAscii(entry.key).empty()){if(!body.empty())body+='&';body+=formEncode(trimAscii(entry.key))+"="+formEncode(entry.value);}return body;
 }
-bool buildMultipartFormBody(const std::vector<KeyValueEntry>& fields,const string& boundary,string& body,wstring& error) {
-    body.clear();error.clear();auto quoted=[](string value){size_t at=0;while((at=value.find_first_of("\\\"\r\n",at))!=string::npos){if(value[at]=='\r'||value[at]=='\n')value.erase(at,1);else{value.insert(at,"\\");at+=2;}}return value;};
-    for(const auto& entry:fields)if(entry.enabled&&!trimAscii(entry.key).empty()){
-        string name=quoted(trimAscii(entry.key));body+="--"+boundary+"\r\nContent-Disposition: form-data; name=\""+name+"\"";
-        if(_stricmp(entry.type.c_str(),"file")==0){std::filesystem::path path=std::filesystem::u8path(entry.value);std::ifstream input(path,std::ios::binary);if(!input){error=L"无法读取表单文件："+path.wstring();body.clear();return false;}std::error_code ec;auto size=std::filesystem::file_size(path,ec);if(ec||size>100ull*1024*1024){error=L"表单文件无效或超过 100 MB："+path.wstring();body.clear();return false;}string bytes((std::istreambuf_iterator<char>(input)),{});string filename=quoted(toUtf8(path.filename().wstring()));body+="; filename=\""+filename+"\"\r\nContent-Type: application/octet-stream\r\n\r\n";body+=bytes;body+="\r\n";}
-        else {body+="\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n"+entry.value+"\r\n";}
+
+namespace {
+constexpr DWORD fileLimit = 100 * 1024 * 1024;
+constexpr DWORD uploadChunkSize = 64 * 1024;
+
+string quotedField(const string& value) {
+    string result;
+    for (char c : value) {
+        if (c == '\r' || c == '\n') continue;
+        if (c == '\\' || c == '"') result += '\\';
+        result += c;
     }
-    body+="--"+boundary+"--\r\n";return true;
+    return result;
 }
 
-HttpResult executeHttp(const RequestSnapshot& input,std::atomic<bool>& cancel,std::atomic<HINTERNET>* activeRequest) {
-    HttpResult result;auto started=std::chrono::steady_clock::now();
-    auto setFailureBody=[&](const wstring& message){result.errorMessage=message;result.rawBody=toUtf8(message);result.prettyBody=result.rawBody;};
+struct CloseFile {
+    void operator()(HANDLE file) const { CloseHandle(file); }
+};
+
+struct MultipartPart {
+    string header;
+    std::string_view text;
+    std::unique_ptr<void, CloseFile> file;
+    DWORD fileSize = 0;
+};
+
+struct MultipartUpload {
+    std::vector<MultipartPart> parts;
+    string closing;
+    DWORD length = 0;
+};
+
+// Pin the files while measuring and transmitting so Content-Length describes the
+// same bytes even if another process tries to replace a file during the upload.
+DWORD prepareMultipart(const std::vector<KeyValueEntry>& fields, const string& boundary,
+                       MultipartUpload& upload, const std::atomic<bool>& cancel, wstring& error) {
+    upload.closing = "--" + boundary + "--\r\n";
+    uint64_t total = upload.closing.size();
+    for (const auto& field : fields) {
+        if (cancel.load()) return ERROR_WINHTTP_OPERATION_CANCELLED;
+        if (!field.enabled) continue;
+        const string key = trimAscii(field.key);
+        if (key.empty()) continue;
+        auto& part = upload.parts.emplace_back();
+        part.header = "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + quotedField(key) + "\"";
+        if (_stricmp(field.type.c_str(), "file") == 0) {
+            const std::filesystem::path path(toWide(field.value));
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                      FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                const DWORD code = GetLastError();
+                error = L"无法读取表单文件：" + path.wstring();
+                return code;
+            }
+            part.file.reset(file);
+            LARGE_INTEGER size{};
+            if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &size) || size.QuadPart < 0 ||
+                size.QuadPart > fileLimit) {
+                error = L"表单文件无效或超过 100 MB：" + path.wstring();
+                return ERROR_FILE_TOO_LARGE;
+            }
+            part.fileSize = static_cast<DWORD>(size.QuadPart);
+            part.header += "; filename=\"" + quotedField(toUtf8(path.filename().wstring())) +
+                           "\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+        } else {
+            part.header += "\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n";
+            part.text = field.value;
+        }
+        total += part.header.size() + part.text.size() + part.fileSize + 2; // trailing CRLF
+        if (total > MAXDWORD) {
+            error = L"表单总大小超过 4 GB，请分批上传。";
+            return ERROR_FILE_TOO_LARGE;
+        }
+    }
+    upload.length = static_cast<DWORD>(total);
+    return ERROR_SUCCESS;
+}
+
+template<class Write>
+DWORD streamMultipart(const MultipartUpload& upload, const std::atomic<bool>& cancel, Write write, wstring& error) {
+    char buffer[uploadChunkSize];
+    for (const auto& part : upload.parts) {
+        if (cancel.load()) return ERROR_WINHTTP_OPERATION_CANCELLED;
+        if (DWORD code = write(part.header)) return code;
+        if (part.file) {
+            for (DWORD left = part.fileSize; left;) {
+                if (cancel.load()) return ERROR_WINHTTP_OPERATION_CANCELLED;
+                DWORD n = 0;
+                if (!ReadFile(part.file.get(), buffer, std::min(left, uploadChunkSize), &n, nullptr) || !n) {
+                    error = L"读取表单文件失败，上传已中止。";
+                    return ERROR_READ_FAULT;
+                }
+                if (DWORD code = write(std::string_view(buffer, n))) return code;
+                left -= n;
+            }
+        } else if (DWORD code = write(part.text)) {
+            return code;
+        }
+        if (DWORD code = write("\r\n")) return code;
+    }
+    return write(upload.closing);
+}
+
+DWORD writeUpload(HINTERNET request, const std::atomic<bool>& cancel, std::string_view data) {
+    while (!data.empty()) {
+        if (cancel.load()) return ERROR_WINHTTP_OPERATION_CANCELLED;
+        const DWORD size = static_cast<DWORD>(std::min<size_t>(uploadChunkSize, data.size()));
+        DWORD written = 0;
+        if (!WinHttpWriteData(request, data.data(), size, &written)) return GetLastError();
+        if (!written) return ERROR_WINHTTP_CONNECTION_ERROR;
+        data.remove_prefix(written);
+    }
+    return ERROR_SUCCESS;
+}
+
+DWORD sendMultipart(HINTERNET request, const MultipartUpload& upload, const std::atomic<bool>& cancel,
+                    wstring& error) {
+    const auto write = [&](std::string_view chunk) { return writeUpload(request, cancel, chunk); };
+    // A 307/308 can require an explicit replay because WinHTTP does not own the
+    // streamed bytes. Never retry ordinary transport failures for a write.
+    constexpr int maxReplays = 10;
+    for (int attempt = 0; attempt <= maxReplays; ++attempt) {
+        if (cancel.load()) return ERROR_WINHTTP_OPERATION_CANCELLED;
+        if (attempt) {
+            for (const auto& part : upload.parts) {
+                if (part.file && !SetFilePointerEx(part.file.get(), {}, nullptr, FILE_BEGIN)) {
+                    error = L"无法重新读取表单文件，上传已中止。";
+                    return ERROR_READ_FAULT;
+                }
+            }
+        }
+        DWORD code = ERROR_SUCCESS;
+        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA,
+                                0, upload.length, 0)) {
+            code = GetLastError();
+        } else {
+            code = streamMultipart(upload, cancel, write, error);
+            if (!code && !cancel.load() && !WinHttpReceiveResponse(request, nullptr)) code = GetLastError();
+        }
+        if (code != ERROR_WINHTTP_RESEND_REQUEST) return code;
+    }
+    return ERROR_WINHTTP_RESEND_REQUEST;
+}
+}
+
+// Used by callers that explicitly need an encoded body. The HTTP path streams it.
+bool buildMultipartFormBody(const std::vector<KeyValueEntry>& fields, const string& boundary,
+                            string& body, wstring& error) {
+    body.clear();
+    error.clear();
+    MultipartUpload upload;
+    const std::atomic<bool> cancel{false};
+    if (prepareMultipart(fields, boundary, upload, cancel, error)) return false;
+    body.reserve(upload.length);
+    const auto append = [&](std::string_view chunk) { body.append(chunk); return DWORD{ERROR_SUCCESS}; };
+    if (!streamMultipart(upload, cancel, append, error)) return true;
+    body.clear();
+    return false;
+}
+
+HttpResult executeHttp(const RequestSnapshot& input, std::atomic<bool>& cancel,
+                       std::atomic<HINTERNET>* activeRequest, ResponseMode mode, HttpTimeouts timeouts) {
+    HttpResult result;
+    const auto started = std::chrono::steady_clock::now();
+    auto setFailureBody = [&](const wstring& message) {
+        result.errorMessage = message;
+        result.rawBody = toUtf8(message);
+        if (mode == ResponseMode::Full) result.prettyBody = result.rawBody;
+    };
     if(cancel.load()){result.cancelled=true;setFailureBody(L"请求已取消。");return result;}
     string rawUrl=buildRequestUrl(input);
     wstring url=toWide(rawUrl);
@@ -143,39 +327,85 @@ HttpResult executeHttp(const RequestSnapshot& input,std::atomic<bool>& cancel,st
     wstring object=path[0]?path:L"/";wstring suffix=extra;
     auto fragmentAt=suffix.find(L'#');if(fragmentAt!=wstring::npos)suffix.resize(fragmentAt);
     object+=suffix;
-    string body=input.body;string multipartBoundary;
-    if(input.bodyType=="Form URL Encoded") {
-        body=buildFormBody(input.formFields);
-    } else if(input.bodyType=="Multipart Form Data") {
-        multipartBoundary="----FeatherApi"+newId();wstring multipartError;if(!buildMultipartFormBody(input.formFields,multipartBoundary,body,multipartError)){result.errorCode=ERROR_FILE_NOT_FOUND;setFailureBody(multipartError);result.durationMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count();return result;}
-    } else if(input.bodyType=="None") body.clear();
+    const bool multipart = input.bodyType == "Multipart Form Data";
+    MultipartUpload upload;
+    string formBody, boundary;
+    wstring uploadError;
+    std::string_view body = input.body;
+    if (input.bodyType == "Form URL Encoded") {
+        formBody = buildFormBody(input.formFields);
+        body = formBody;
+    } else if (multipart) {
+        body = {};
+        boundary = "----FeatherApi" + newId();
+        const DWORD code = prepareMultipart(input.formFields, boundary, upload, cancel, uploadError);
+        if (code) {
+            result.cancelled = cancel.load();
+            result.errorCode = result.cancelled ? 0 : code;
+            setFailureBody(result.cancelled ? L"请求已取消。" : uploadError);
+            result.durationMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count();
+            return result;
+        }
+    } else if (input.bodyType == "None") {
+        body = {};
+    }
+    if (body.size() > MAXDWORD) {
+        result.errorCode = ERROR_FILE_TOO_LARGE;
+        setFailureBody(L"请求正文超过 4 GB，请分批发送。");
+        return result;
+    }
+
     wstring headers;
-    bool hasContentType=false;
-    for(const auto& entry:input.headers)if(entry.enabled&&!trimAscii(entry.key).empty()) {
-        string key=trimAscii(entry.key),lower=key;for(char& c:lower)c=(char)std::tolower((unsigned char)c);if(input.bodyType=="None"&&(lower=="content-type"||lower=="content-length"))continue;
-        headers+=toWide(key)+L": "+toWide(entry.value)+L"\r\n";if(lower=="content-type")hasContentType=true;
+    bool hasContentType = false;
+    for (const auto& entry : input.headers) {
+        if (!entry.enabled) continue;
+        const string key = trimAscii(entry.key);
+        if (key.empty()) continue;
+        const bool type = _stricmp(key.c_str(), "Content-Type") == 0;
+        const bool length = _stricmp(key.c_str(), "Content-Length") == 0;
+        // Multipart framing is owned by the encoder, including for imported requests.
+        if ((multipart || input.bodyType == "None") && (type || length)) continue;
+        if (multipart && _stricmp(key.c_str(), "Transfer-Encoding") == 0) continue;
+        headers += toWide(key) + L": " + toWide(entry.value) + L"\r\n";
+        if (type) hasContentType = true;
     }
     if(!hasContentType&&input.bodyType=="JSON")headers+=L"Content-Type: application/json; charset=utf-8\r\n";
     if(!hasContentType&&input.bodyType=="Form URL Encoded")headers+=L"Content-Type: application/x-www-form-urlencoded\r\n";
-    if(!hasContentType&&input.bodyType=="Multipart Form Data")headers+=L"Content-Type: multipart/form-data; boundary="+toWide(multipartBoundary)+L"\r\n";
+    if(multipart)headers+=L"Content-Type: multipart/form-data; boundary="+toWide(boundary)+L"\r\n";
     if(!hasContentType&&input.bodyType=="Raw")headers+=L"Content-Type: text/plain; charset=utf-8\r\n";
 
+    // A WinHTTP session owns its automatic cookie cache. Keep it local to this
+    // request and its redirects instead of sharing cookies between tabs.
     HINTERNET session=WinHttpOpen(L"",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
     HINTERNET connection=session?WinHttpConnect(session,host,parts.nPort,0):nullptr;
     HINTERNET request=connection?WinHttpOpenRequest(connection,toWide(input.method).c_str(),object.c_str(),nullptr,
         WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,parts.nScheme==INTERNET_SCHEME_HTTPS?WINHTTP_FLAG_SECURE:0):nullptr;
-    if(activeRequest)activeRequest->store(request);
-    if(request) {
-        WinHttpSetTimeouts(request,0,0,0,0);
-        DWORD policy=WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-        WinHttpSetOption(request,WINHTTP_OPTION_REDIRECT_POLICY,&policy,sizeof(policy));
-        if(!headers.empty())WinHttpAddRequestHeaders(request,headers.c_str(),(DWORD)-1,WINHTTP_ADDREQ_FLAG_ADD);
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    DWORD headerTimeout = static_cast<DWORD>(timeouts.receiveMs);
+    DWORD code = ERROR_SUCCESS;
+    if (!request ||
+        !WinHttpSetTimeouts(request, timeouts.resolveMs, timeouts.connectMs, timeouts.sendMs, timeouts.receiveMs) ||
+        !WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &headerTimeout, sizeof(headerTimeout)) ||
+        !WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) ||
+        (!headers.empty() && !WinHttpAddRequestHeaders(request, headers.c_str(), DWORD(-1), WINHTTP_ADDREQ_FLAG_ADD))) {
+        code = GetLastError();
     }
-    BOOL ok=!cancel.load()&&request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,
-        body.empty()?WINHTTP_NO_REQUEST_DATA:(void*)body.data(),(DWORD)body.size(),(DWORD)body.size(),0);
-    if(ok)ok=WinHttpReceiveResponse(request,nullptr);
-    if(ok) {
+    if (activeRequest) activeRequest->store(request);
+    if (!code && !cancel.load() && multipart) {
+        code = sendMultipart(request, upload, cancel, uploadError);
+        upload.parts.clear();
+    } else if (!code && !cancel.load()) {
+        const DWORD bodySize = static_cast<DWORD>(body.size());
+        if (!WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<char*>(body.data()),
+                                bodySize, bodySize, 0)) {
+            code = GetLastError();
+        }
+        if (!code && !cancel.load() && !WinHttpReceiveResponse(request, nullptr)) code = GetLastError();
+    }
+    if (!code && !cancel.load()) {
         DWORD finalUrlSize=0;WinHttpQueryOption(request,WINHTTP_OPTION_URL,nullptr,&finalUrlSize);
         if(GetLastError()==ERROR_INSUFFICIENT_BUFFER&&finalUrlSize){wstring finalUrl(finalUrlSize/sizeof(wchar_t),L'\0');if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,finalUrl.data(),&finalUrlSize)){while(!finalUrl.empty()&&!finalUrl.back())finalUrl.pop_back();result.finalUrl=toUtf8(finalUrl);}}
         DWORD size=sizeof(result.statusCode);
@@ -192,21 +422,20 @@ HttpResult executeHttp(const RequestSnapshot& input,std::atomic<bool>& cancel,st
         std::stable_sort(result.headers.begin(),result.headers.end(),[](const KeyValueEntry& left,const KeyValueEntry& right){return _stricmp(left.key.c_str(),right.key.c_str())<0;});
         char buffer[8192];DWORD read=0;
         while(!cancel) {
-            if(!WinHttpReadData(request,buffer,sizeof(buffer),&read)){ok=FALSE;break;}
+            if(!WinHttpReadData(request,buffer,sizeof(buffer),&read)){code=GetLastError();break;}
             if(!read)break;size_t remaining=5*1024*1024-result.rawBody.size();if(!remaining){result.truncated=true;break;}size_t take=std::min<size_t>(read,remaining);result.rawBody.append(buffer,take);if(take<read){result.truncated=true;break;}
         }
     }
     result.cancelled=cancel.load();
-    result.transportSuccess=ok&&!result.cancelled;
+    result.transportSuccess=!code&&!result.cancelled;
     if(result.cancelled)setFailureBody(L"请求已取消。");
     else if(!result.transportSuccess) {
-        result.errorCode=GetLastError();
-        setFailureBody(normalizedHttpError(result.errorCode));
+        result.errorCode=code;
+        setFailureBody(uploadError.empty() ? normalizedHttpError(code) : uploadError);
     }
     if(result.transportSuccess){
         result.rawBody=toUtf8(decodeBody(result.rawBody,result.headers));
-        result.prettyBody=result.rawBody.size()<=2*1024*1024?formatResponseBody(result.rawBody,result.headers):result.rawBody;
-        if(result.truncated)result.prettyBody+="\r\n\r\n[响应超过 5 MB，内容已截断]";
+        formatResponseBody(result, mode);
     }
     result.durationMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count();
     if(activeRequest){HINTERNET owned=activeRequest->exchange(nullptr);if(owned)WinHttpCloseHandle(owned);}

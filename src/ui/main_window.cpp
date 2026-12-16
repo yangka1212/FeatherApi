@@ -1,9 +1,14 @@
 #include "ui/main_window.h"
 #include "ui/environment_page.h"
+#include "ui/response/response_search.h"
+#include "ui/sidebar_tree.h"
 #include "ui/ui_helpers.h"
+#include "ui/editor/code_editor.h"
 #include "domain/interaction_state.h"
 #include "application/openapi_import.h"
+#include "ui/openapi_download.h"
 #include "application/request_operations.h"
+#include "application/url_query.h"
 #include "infrastructure/http_client.h"
 #include "json/json.h"
 #include "platform/encoding.h"
@@ -13,8 +18,6 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <richedit.h>
-#include <richole.h>
-#include <tom.h>
 #include <shlwapi.h>
 #include <algorithm>
 #include <chrono>
@@ -29,6 +32,7 @@
 
 using std::string;
 using std::wstring;
+using codeEditor::jsonValueSelection;
 
 namespace {
 enum : int {
@@ -42,10 +46,11 @@ enum : int {
     IDM_FOLDER_ADD_REQUEST=1000,IDM_FOLDER_ADD_CHILD,IDM_FOLDER_IMPORT,IDM_FOLDER_RENAME,IDM_FOLDER_DELETE,
     IDM_REQUEST_OPEN,IDM_REQUEST_RENAME,IDM_REQUEST_DUPLICATE,IDM_REQUEST_MOVE,IDM_REQUEST_DELETE,
     IDM_SAVE_CASE,IDM_CASE_DELETE,
-    IDM_TAB_CLOSE_ALL,IDM_TAB_CLOSE_OTHERS,IDM_TAB_CLOSE_LEFT,IDM_TAB_CLOSE_RIGHT,IDM_CANCEL_IMPORT
+    IDM_TAB_CLOSE_ALL,IDM_TAB_CLOSE_OTHERS,IDM_TAB_CLOSE_LEFT,IDM_TAB_CLOSE_RIGHT,IDM_CANCEL_IMPORT,
+    IDM_SAVE_ALL
 };
 constexpr UINT WM_HTTP_DONE=WM_APP+1;
-constexpr UINT WM_SEARCH_REFRESH=WM_APP+2;
+constexpr UINT WM_SEARCH_CLEARED=WM_APP+2;
 constexpr UINT WM_IMPORT_DONE=WM_APP+3;
 constexpr UINT WM_EDIT_ENTRY_CELL=WM_APP+4;
 constexpr UINT WM_UPDATE_TAB_OVERFLOW=WM_APP+5;
@@ -55,6 +60,7 @@ constexpr UINT_PTR DIRTY_TIMER=3;
 constexpr UINT_PTR FIND_WRAP_TIMER=4;
 constexpr UINT_PTR BODY_STYLE_TIMER=5;
 constexpr UINT_PTR JSON_RECHECK_TIMER=6;
+constexpr UINT_PTR SIDEBAR_SEARCH_TIMER=7;
 constexpr int SECTION_TAB_WIDTH=62;
 constexpr int REQUEST_TAB_HORIZONTAL_PADDING=13;
 constexpr int REQUEST_TAB_MAX_WIDTH=240;
@@ -68,18 +74,9 @@ constexpr int REQUEST_BAR_HEIGHT=40;
 constexpr int REQUEST_CONTROL_CORNER_DIAMETER=10;
 constexpr int REQUEST_EDITOR_TOP=REQUEST_BAR_TOP+REQUEST_BAR_HEIGHT+10;
 
-struct NodeRef {
-    enum class Kind { Folder, Request, Case } kind;
-    void* value;
-    ApiFolder* ownerFolder;
-    ApiRequest* ownerRequest;
-    HTREEITEM item{};
-    bool searchHit=false;
-    wstring searchHint;
-};
 wstring gRenderedSearch;
 bool gSearchComposing=false;
-enum class JsonCheck { None, Send, Format };
+enum class JsonCheck { None, Send, Format, Compress };
 struct TabState {
     ApiRequest* request=nullptr;
     ApiRequestCase* requestCase=nullptr;
@@ -89,12 +86,13 @@ struct TabState {
     std::atomic<bool> sending=false;
     std::atomic<bool> workerFinished=true;
     std::thread worker;
-    string responseRaw,responsePretty;
+    ResponseBody responseBody;
     std::vector<KeyValueEntry> responseHeaders;
     wstring summary;
     wstring validation;
     JsonCheck jsonCheck=JsonCheck::None;
     bool jsonRecheckPending=false;
+    bool bodyPending=false;
     wstring responseSummary;
     std::unique_ptr<RequestSnapshot> responseRequest;
     bool oldResponse=false,rawView=false,findVisible=false,displayedDirty=false;
@@ -110,7 +108,6 @@ struct TabState {
     ~TabState(){cancelNow();if(worker.joinable())worker.join();}
 };
 struct HttpCompletion { std::shared_ptr<TabState> tab;HttpResult result;RequestSnapshot request; };
-struct ImportDownload { string targetId;string sourceUrl;HttpResult result; };
 struct FolderChoice { ApiFolder* folder=nullptr;std::wstring label; };
 struct FolderPickerContext { const std::vector<FolderChoice>* choices=nullptr;ApiFolder* selected=nullptr;bool accepted=false; };
 
@@ -126,10 +123,15 @@ HBRUSH gSidebarBrush{},gWhiteBrush{};
 HBRUSH gAccentBrush{},gSelectedBrush{},gHoverBrush{},gBorderBrush{};
 AppData gData;
 WorkspaceContent gSavedContent;
+WorkspaceLoad gWorkspaceLoad=WorkspaceLoad::Unreadable;
+bool gEnvironmentsReady=false;
+bool workspaceReady() {
+    return gWorkspaceLoad==WorkspaceLoad::Loaded||gWorkspaceLoad==WorkspaceLoad::Missing;
+}
 bool gSaveFailed=false,gClosingPrompt=false;
 std::vector<std::pair<UINT,WPARAM>> gDeferredCompletions;
 std::weak_ptr<TabState> gDisplayedTab;
-std::vector<std::unique_ptr<NodeRef>> gNodeRefs;
+SidebarTree gSidebar;
 std::vector<std::shared_ptr<TabState>> gTabs;
 // Keep closed tabs owned by the UI thread until their HTTP workers have exited.
 std::vector<std::shared_ptr<TabState>> gRetiredTabs;
@@ -166,10 +168,8 @@ int gTabClipStart=0,gRequestTabContentWidth=0,gRequestTabViewportX=0,gRequestTab
 bool gResponseFindVisible=false;
 wstring gResponseFindQuery;
 size_t gResponseFindPosition=wstring::npos;
-wstring gResponseSearchText;
-std::vector<size_t> gResponseMatches,gResponseHighlights;
-size_t gResponseHighlightLength=0,gResponseHighlightCurrent=wstring::npos;
-bool gApplyingResponseHighlights=false,gResponseFindWrapped=false;
+ResponseSearch gResponseSearch;
+bool gResponseFindWrapped=false;
 UINT gDpi=96;
 std::unordered_set<string> gExpandedRequests;
 
@@ -254,37 +254,67 @@ void showSaveFeedback(bool success) {
     if(success)SetTimer(gWindow,SAVE_FEEDBACK_TIMER,1600,nullptr);
 }
 
-CaseContent caseContent(const TabState& tab) {
-    return {RequestContent::from(*tab.caseSnapshot),toUtf8(tab.responseSummary),tab.responseRaw,tab.responsePretty,tab.responseHeaders};
-}
 bool tabDirty(const TabState& tab) {
-    if(tab.requestCase){auto found=gSavedContent.cases.find(tab.requestCase->id);return found==gSavedContent.cases.end()||!(found->second==caseContent(tab));}
-    auto found=gSavedContent.requests.find(tab.request->id);
-    return found==gSavedContent.requests.end()||!(found->second==RequestContent::from(*tab.request));
+    if (tab.bodyPending) return true;
+    if (tab.requestCase) {
+        const auto found = gSavedContent.cases.find(tab.requestCase->id);
+        if (found == gSavedContent.cases.end()) return true;
+        const auto& saved = found->second;
+        return !saved.request.matches(*tab.caseSnapshot) || !(saved.responseBody == tab.responseBody) ||
+               saved.summary != toUtf8(tab.responseSummary) || !sameEntries(saved.headers, tab.responseHeaders);
+    }
+    const auto found = gSavedContent.requests.find(tab.request->id);
+    return found == gSavedContent.requests.end() || !found->second.matches(*tab.request);
 }
+
 bool workspaceDirty() {
-    for(const auto& tab:gTabs)if(tabDirty(*tab))return true;
-    return !(gSavedContent==WorkspaceContent::from(gData));
+    for (const auto& tab : gTabs) if (tabDirty(*tab)) return true;
+    return !gSavedContent.matches(gData);
 }
+
 void updateDirtyStatus() {
-    bool changed=false;for(auto& tab:gTabs){bool dirty=tabDirty(*tab);if(dirty!=tab->displayedDirty){tab->displayedDirty=dirty;changed=true;}}
-    if(changed)refreshRequestTabs();
-    gSaveStatus=gSaveFailed?L"保存失败，请重试":(workspaceDirty()?L"未保存":L"已保存");
-    if(gSaveStatus==L"未保存"&&textOf(gSave)==L"已保存"){KillTimer(gWindow,SAVE_FEEDBACK_TIMER);setText(gSave,L"保存");}
+    bool anyDirty = false;
+    bool changed = false;
+    for (auto& tab : gTabs) {
+        const bool dirty = tabDirty(*tab);
+        anyDirty |= dirty;
+        changed |= dirty != tab->displayedDirty;
+        tab->displayedDirty = dirty;
+    }
+    // The dot is owner-drawn and never affects tab width.
+    if (changed) InvalidateRect(gRequestTabs, nullptr, FALSE);
+    gSaveStatus = gSaveFailed ? L"保存失败，请重试" :
+                  (anyDirty || !gSavedContent.matches(gData) ? L"未保存" : L"已保存");
+    const auto current = selectedTab();
+    if ((current ? current->displayedDirty : anyDirty) && textOf(gSave) == L"已保存") {
+        KillTimer(gWindow, SAVE_FEEDBACK_TIMER);
+        setText(gSave, L"保存");
+    }
     if(gSave)InvalidateRect(gSave,nullptr,FALSE);
 }
 
+// A modal prompt pumps messages. Apply completions only once the user has
+// finished deciding what to do with the current snapshot.
+struct SavePromptScope {
+    SavePromptScope(){gClosingPrompt=true;}
+    ~SavePromptScope(){
+        gClosingPrompt=false;
+        for(auto pending:gDeferredCompletions)PostMessageW(gWindow,pending.first,pending.second,0);
+        gDeferredCompletions.clear();
+    }
+};
 int askSaveChanges(const wstring& title,const wstring& message,bool exiting=false) {
-    TASKDIALOG_BUTTON buttons[]={{IDYES,exiting?L"保存全部并退出":L"保存全部并关闭"},
+    TASKDIALOG_BUTTON buttons[]={{IDYES,exiting?L"保存全部并退出":L"保存目标标签并关闭"},
         {IDNO,exiting?L"放弃修改并退出":L"放弃目标标签修改"},{IDCANCEL,L"取消"}};
     TASKDIALOGCONFIG config{};config.cbSize=sizeof(config);config.hwndParent=gWindow;
     config.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_POSITION_RELATIVE_TO_WINDOW;
     config.pszWindowTitle=L"FeatherApi";config.pszMainInstruction=title.c_str();config.pszContent=message.c_str();
     config.cButtons=3;config.pButtons=buttons;config.nDefaultButton=IDCANCEL;config.pszMainIcon=TD_WARNING_ICON;
-    int choice=IDCANCEL;gClosingPrompt=true;
+    SavePromptScope promptScope;
+    int choice=IDCANCEL;
     HRESULT result=gServices.showTaskDialog(&config,&choice,nullptr,nullptr);
-    if(FAILED(result))choice=MessageBoxW(gWindow,(message+L"\r\n\r\n是：保存全部\r\n否：放弃修改\r\n取消：返回编辑").c_str(),title.c_str(),MB_YESNOCANCEL|MB_ICONWARNING|MB_DEFBUTTON3);
-    gClosingPrompt=false;for(auto pending:gDeferredCompletions)PostMessageW(gWindow,pending.first,pending.second,0);gDeferredCompletions.clear();return choice;
+    if(FAILED(result))choice=MessageBoxW(gWindow,(message+L"\r\n\r\n是："+buttons[0].pszButtonText+L"\r\n否：放弃修改\r\n取消：返回编辑").c_str(),title.c_str(),MB_YESNOCANCEL|MB_ICONWARNING|MB_DEFBUTTON3);
+    return choice;
 }
 
 constexpr COLORREF COLOR_ACCENT=RGB(37,99,235);
@@ -708,7 +738,7 @@ void drawRequestControl(const DRAWITEMSTRUCT* draw) {
         int cx=rect.left+px(26);POINT plane[]={{cx-px(7),cy-px(6)},{cx+px(7),cy},{cx-px(7),cy+px(6)},{cx-px(4),cy},{cx-px(7),cy-px(6)}};Polyline(dc,plane,5);MoveToEx(dc,cx-px(4),cy,nullptr);LineTo(dc,cx+px(7),cy);
     }
     SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);SelectObject(dc,oldFont);
-    if(save&&gSaveStatus==L"未保存"){RECT dot{saveIconCenter+px(4),cy-px(11),saveIconCenter+px(9),cy-px(6)};fillRoundRect(dc,dot,COLOR_ACCENT,5);}
+    if(save&&!saved&&gSaveStatus==L"未保存"){RECT dot{saveIconCenter+px(4),cy-px(11),saveIconCenter+px(9),cy-px(6)};fillRoundRect(dc,dot,COLOR_ACCENT,5);}
     if((draw->itemState&ODS_FOCUS)&&!(draw->itemState&ODS_NOFOCUSRECT)){RECT focus=rect;InflateRect(&focus,-px(4),-px(4));drawFocusRing(dc,focus);}
 }
 
@@ -994,50 +1024,7 @@ ApiFolder* findFolderByIdIn(ApiFolder& folder,const string& id) {
     if(folder.id==id)return &folder;for(auto& child:folder.children)if(auto found=findFolderByIdIn(*child,id))return found;return nullptr;
 }
 ApiFolder* findFolderById(const string& id){for(auto& folder:gData.folders)if(auto found=findFolderByIdIn(*folder,id))return found;return nullptr;}
-std::unique_ptr<ApiFolder> cloneFolderForImport(const ApiFolder& source) {
-    auto result=std::make_unique<ApiFolder>();result->id=source.id;result->name=source.name;result->expanded=source.expanded;
-    for(const auto& child:source.children)result->children.push_back(cloneFolderForImport(*child));
-    for(const auto& request:source.requests){auto copy=cloneRequest(*request);copy->id=request->id;result->requests.push_back(std::move(copy));}return result;
-}
 ApiRequest* firstRequestIn(ApiFolder& folder){if(!folder.requests.empty())return folder.requests.front().get();for(auto& child:folder.children)if(auto request=firstRequestIn(*child))return request;return nullptr;}
-bool containsText(const string& value,const wstring& query){wstring hay=toWide(value);return StrStrIW(hay.c_str(),query.c_str())!=nullptr;}
-
-HTREEITEM insertTreeItem(HTREEITEM parent,const wstring& label,NodeRef::Kind kind,void* value,ApiFolder* ownerFolder,ApiRequest* ownerRequest) {
-    auto ref=std::make_unique<NodeRef>();ref->kind=kind;ref->value=value;ref->ownerFolder=ownerFolder;ref->ownerRequest=ownerRequest;
-    TVINSERTSTRUCTW insert{};insert.hParent=parent;insert.hInsertAfter=TVI_LAST;insert.item.mask=TVIF_TEXT|TVIF_PARAM;
-    insert.item.pszText=(LPWSTR)label.c_str();insert.item.lParam=(LPARAM)ref.get();
-    HTREEITEM item=TreeView_InsertItem(gTree,&insert);ref->item=item;gNodeRefs.push_back(std::move(ref));return item;
-}
-bool folderMatches(const ApiFolder& folder,const wstring& query) {
-    if(query.empty()||containsText(folder.name,query))return true;
-    for(auto& r:folder.requests){
-        if(containsText(r->name,query)||containsText(r->url,query))return true;
-        for(auto& c:r->cases)if(containsText(c->name,query))return true;
-    }
-    for(auto& c:folder.children)if(folderMatches(*c,query))return true;return false;
-}
-void insertFolder(ApiFolder& folder,HTREEITEM parent,const wstring& query,bool parentMatches=false) {
-    bool ownMatch=parentMatches||query.empty()||containsText(folder.name,query);if(!ownMatch&&!folderMatches(folder,query))return;
-    bool searching=!query.empty();
-    wstring label=toWide(folder.name);
-    HTREEITEM item=insertTreeItem(parent,label,NodeRef::Kind::Folder,&folder,&folder,nullptr);
-    for(auto& child:folder.children)insertFolder(*child,item,query,ownMatch);
-    for(auto& request:folder.requests) {
-        bool requestMatches=ownMatch||containsText(request->name,query)||containsText(request->url,query);
-        bool caseMatches=false;
-        if(searching)for(auto& c:request->cases)if(containsText(c->name,query)){caseMatches=true;break;}
-        if(!requestMatches&&!caseMatches)continue;
-        wstring requestLabel=toWide(request->name);
-        HTREEITEM requestItem=insertTreeItem(item,requestLabel,NodeRef::Kind::Request,request.get(),&folder,request.get());
-        gNodeRefs.back()->searchHit=searching&&requestMatches;
-        for(auto& c:request->cases)if(requestMatches||containsText(c->name,query)){
-            insertTreeItem(requestItem,toWide(c->name),NodeRef::Kind::Case,c.get(),&folder,request.get());
-            gNodeRefs.back()->searchHit=searching;
-        }
-        if(caseMatches||gExpandedRequests.find(request->id)!=gExpandedRequests.end())TreeView_Expand(gTree,requestItem,TVE_EXPAND);
-    }
-    if(searching||folder.expanded)TreeView_Expand(gTree,item,TVE_EXPAND);
-}
 bool treeItemIsRevealed(HTREEITEM item) {
     for(HTREEITEM parent=TreeView_GetParent(gTree,item);parent;parent=TreeView_GetParent(gTree,parent)){
         TVITEMW info{};info.hItem=parent;info.mask=TVIF_STATE;info.stateMask=TVIS_EXPANDED;TreeView_GetItem(gTree,&info);
@@ -1046,7 +1033,7 @@ bool treeItemIsRevealed(HTREEITEM item) {
     return true;
 }
 void rememberTreeExpansion(HTREEITEM item) {
-    if(!item||gRebuildingTree||gSelectingTree||!trimWide(textOf(gSearch)).empty())return;
+    if(!item||gRebuildingTree||gSelectingTree||!gRenderedSearch.empty()||!trimWide(textOf(gSearch)).empty())return;
     TVITEMW info{};info.hItem=item;info.mask=TVIF_PARAM|TVIF_STATE;info.stateMask=TVIS_EXPANDED;
     if(!TreeView_GetItem(gTree,&info))return;
     auto ref=(NodeRef*)info.lParam;if(!ref)return;
@@ -1066,114 +1053,72 @@ LRESULT CALLBACK treeExpansionProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PT
     return result;
 }
 void syncVisibleFolderExpansionState() {
-    if(!gTree||!trimWide(textOf(gSearch)).empty())return;
-    std::function<void(HTREEITEM)> sync=[&](HTREEITEM parent){
-        for(HTREEITEM item=TreeView_GetChild(gTree,parent);item;item=TreeView_GetNextSibling(gTree,item)){
-            TVITEMW info{};info.hItem=item;info.mask=TVIF_PARAM|TVIF_STATE;info.stateMask=TVIS_EXPANDED;
-            if(TreeView_GetItem(gTree,&info)){
-                auto ref=(NodeRef*)info.lParam;
-                if(ref&&ref->kind==NodeRef::Kind::Folder)((ApiFolder*)ref->value)->expanded=(info.state&TVIS_EXPANDED)!=0;
-            }
-            sync(item);
-        }
-    };
-    sync(TVI_ROOT);
-}
-void labelSearchResults() {
-    std::unordered_map<string,std::vector<NodeRef*>> groups;
-    for(auto& node:gNodeRefs)if(node->kind==NodeRef::Kind::Request)
-        groups[node->ownerRequest->name].push_back(node.get());
-    for(auto& group:groups){
-        auto& rows=group.second;
-        size_t common=0;
-        if(rows.size()>1){
-            std::unordered_map<wstring,size_t> pathCounts;
-            for(auto row:rows){
-                auto url=toWide(row->ownerRequest->url);
-                auto end=url.find_first_of(L"?#");
-                if(end!=wstring::npos)url.resize(end);
-                auto scheme=url.find(L"://");
-                auto path=scheme==wstring::npos?0:url.find(L'/',scheme+3);
-                row->searchHint=path==wstring::npos?L"/":url.substr(path);
-                ++pathCounts[row->searchHint];
-            }
-            for(auto row:rows)if(pathCounts.at(row->searchHint)>1){
-                auto url=toWide(row->ownerRequest->url);
-                URL_COMPONENTSW parts{};parts.dwStructSize=sizeof(parts);parts.dwHostNameLength=(DWORD)-1;
-                if(WinHttpCrackUrl(url.c_str(),0,0,&parts)&&parts.dwHostNameLength){
-                    wstring host(parts.lpszHostName,parts.dwHostNameLength);
-                    if(parts.nPort!=(parts.nScheme==INTERNET_SCHEME_HTTPS?443:80))host+=L":"+std::to_wstring(parts.nPort);
-                    row->searchHint=host+row->searchHint;
-                }
-            }
-            const auto& first=rows.front()->searchHint;
-            size_t prefix=first.size();
-            for(auto row:rows){
-                size_t i=0;while(i<prefix&&i<row->searchHint.size()&&first[i]==row->searchHint[i])++i;
-                prefix=i;
-            }
-            if(prefix && prefix<first.size()){
-                auto slash=first.rfind(L'/',prefix-1);
-                if(slash!=wstring::npos)common=slash;
-            }
-        }
-        for(auto row:rows){
-            row->searchHint.erase(0,common);
-            auto label=toWide(row->ownerRequest->method)+L" "+toWide(group.first);
-            if(!row->searchHint.empty())label+=L"  "+row->searchHint;
-            TVITEMW info{};info.mask=TVIF_TEXT;info.hItem=row->item;info.pszText=label.data();TreeView_SetItem(gTree,&info);
-        }
+    if (!gTree || !gRenderedSearch.empty() || !trimWide(textOf(gSearch)).empty()) return;
+    for (const auto& ref : gSidebar.nodes()) {
+        if (ref.kind != NodeRef::Kind::Folder || !ref.item) continue;
+        TVITEMW item{};
+        item.hItem = ref.item;
+        item.mask = TVIF_STATE;
+        item.stateMask = TVIS_EXPANDED;
+        if (TreeView_GetItem(gTree, &item)) ref.ownerFolder->expanded = (item.state & TVIS_EXPANDED) != 0;
     }
 }
-void rebuildTree() {
-    NodeRef::Kind preserveKind=NodeRef::Kind::Folder;void* preserveValue=nullptr;
-    if(gTreeSelection){preserveKind=gTreeSelection->kind;preserveValue=gTreeSelection->value;}
-    const bool visible=(GetWindowLongPtrW(gTree,GWL_STYLE)&WS_VISIBLE)!=0;
-    if(visible)SendMessageW(gTree,WM_SETREDRAW,FALSE,0);
-    gRebuildingTree=true;
-    gTreeSelection=nullptr;TreeView_DeleteAllItems(gTree);gNodeRefs.clear();wstring query=trimWide(textOf(gSearch));
-    for(auto& folder:gData.folders)insertFolder(*folder,TVI_ROOT,query,false);
-    if(!query.empty())labelSearchResults();
-    if(query!=gRenderedSearch&&!query.empty())preserveValue=nullptr;
-    gRenderedSearch=query;
-    bool emptySearch=!query.empty()&&!TreeView_GetRoot(gTree);
-    setVisible(gSearchEmpty,emptySearch);
-    setVisible(gClearSearch,emptySearch);
-    if(preserveValue){
-        std::function<HTREEITEM(HTREEITEM)> find=[&](HTREEITEM parent)->HTREEITEM{
-            for(HTREEITEM item=TreeView_GetChild(gTree,parent);item;item=TreeView_GetNextSibling(gTree,item)){
-                TVITEMW info{};info.hItem=item;info.mask=TVIF_PARAM;TreeView_GetItem(gTree,&info);auto ref=(NodeRef*)info.lParam;
-                if(ref&&ref->kind==preserveKind&&ref->value==preserveValue)return item;
-                if(auto found=find(item))return found;
-            }return (HTREEITEM)nullptr;
-        };
-        if(auto found=find(TVI_ROOT);found&&treeItemIsRevealed(found)){TreeView_SelectItem(gTree,found);TreeView_EnsureVisible(gTree,found);}
+
+void refreshSidebar(bool structural = false) {
+    KillTimer(gWindow, SIDEBAR_SEARCH_TIMER);
+    const wstring query = trimWide(textOf(gSearch));
+    const bool changed = query != gRenderedSearch;
+    if (!structural && !changed && !gSidebar.hasEdits()) {
+        InvalidateRect(gTree, nullptr, FALSE);
+        return;
     }
-    gRebuildingTree=false;
-    if(visible){
-        SendMessageW(gTree,WM_SETREDRAW,TRUE,0);
-        RedrawWindow(gTree,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_FRAME);
+    const auto kind = gTreeSelection ? gTreeSelection->kind : NodeRef::Kind::Folder;
+    void* preserve = gTreeSelection && (!changed || query.empty()) ? gTreeSelection->value : nullptr;
+    const bool visible = (GetWindowLongPtrW(gTree, GWL_STYLE) & WS_VISIBLE) != 0;
+    if (visible) SendMessageW(gTree, WM_SETREDRAW, FALSE, 0);
+    gRebuildingTree = true;
+    if (structural || changed) gTreeSelection = nullptr;
+    if (structural) gSidebar.reset(gTree, gData);
+    gSidebar.render(gTree, query, gExpandedRequests, changed && !structural);
+    gRenderedSearch = query;
+    const bool empty = !query.empty() && !TreeView_GetRoot(gTree);
+    setVisible(gSearchEmpty, empty);
+    setVisible(gClearSearch, empty);
+    if (preserve && (structural || changed)) {
+        if (auto item = gSidebar.find(kind, preserve); item && treeItemIsRevealed(item)) {
+            TreeView_SelectItem(gTree, item);
+            TreeView_EnsureVisible(gTree, item);
+        }
     }
-    setVisible(gTree,!emptySearch);
+    gRebuildingTree = false;
+    if (visible) {
+        SendMessageW(gTree, WM_SETREDRAW, TRUE, 0);
+        RedrawWindow(gTree, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
+    }
+    setVisible(gTree, !empty);
+}
+
+void rebuildTree() { refreshSidebar(true); }
+
+void refreshRenamedNode(const void* value) {
+    gSidebar.markEdited(value);
+    refreshSidebar();
+}
+
+void scheduleSidebarSearch() {
+    if (gSearchComposing) return;
+    if (!GetWindowTextLengthW(gSearch)) {
+        KillTimer(gWindow, SIDEBAR_SEARCH_TIMER);
+        if (PostMessageW(gWindow, WM_SEARCH_CLEARED, 0, 0)) return;
+    }
+    if (!SetTimer(gWindow, SIDEBAR_SEARCH_TIMER, 45, nullptr)) refreshSidebar();
 }
 
 HTREEITEM findTreeRequest(ApiRequest* request) {
-    std::function<HTREEITEM(HTREEITEM)> find=[&](HTREEITEM parent)->HTREEITEM{
-        for(HTREEITEM item=TreeView_GetChild(gTree,parent);item;item=TreeView_GetNextSibling(gTree,item)){
-            TVITEMW info{};info.hItem=item;info.mask=TVIF_PARAM;TreeView_GetItem(gTree,&info);auto ref=(NodeRef*)info.lParam;
-            if(ref&&ref->kind==NodeRef::Kind::Request&&ref->value==request)return item;
-            if(auto found=find(item))return found;
-        }return (HTREEITEM)nullptr;
-    };
-    return find(TVI_ROOT);
+    return gSidebar.find(NodeRef::Kind::Request, request);
 }
 HTREEITEM findTreeValue(NodeRef::Kind kind,void* value) {
-    std::function<HTREEITEM(HTREEITEM)> find=[&](HTREEITEM parent)->HTREEITEM{
-        for(HTREEITEM item=TreeView_GetChild(gTree,parent);item;item=TreeView_GetNextSibling(gTree,item)){
-            TVITEMW info{};info.hItem=item;info.mask=TVIF_PARAM;TreeView_GetItem(gTree,&info);auto ref=(NodeRef*)info.lParam;
-            if(ref&&ref->kind==kind&&ref->value==value)return item;if(auto found=find(item))return found;
-        }return (HTREEITEM)nullptr;
-    };return find(TVI_ROOT);
+    return gSidebar.find(kind, value);
 }
 void selectTreeValue(NodeRef::Kind kind,void* value) {
     if(auto item=findTreeValue(kind,value);item&&treeItemIsRevealed(item)){gSelectingTree=true;TreeView_SelectItem(gTree,item);TreeView_EnsureVisible(gTree,item);gSelectingTree=false;}
@@ -1795,44 +1740,6 @@ std::vector<KeyValueEntry> readEntryList(HWND list,bool enabled=true) {
     return result;
 }
 
-// Keep the stored address free of query entries: the HTTP layer appends r.query.
-// An unfinished URL stays as entered so typing '?' or a percent escape survives
-// tab switches and saves instead of being rewritten while the user is editing.
-bool decodeUrlQueryPart(const string& raw,string& decoded) {
-    decoded.clear();decoded.reserve(raw.size());
-    auto digit=[](char c)->int {if(c>='0'&&c<='9')return c-'0';if(c>='A'&&c<='F')return c-'A'+10;if(c>='a'&&c<='f')return c-'a'+10;return -1;};
-    for(size_t i=0;i<raw.size();++i){
-        if(raw[i]=='+')decoded+=' ';
-        else if(raw[i]=='%'){
-            if(i+2>=raw.size())return false;
-            int high=digit(raw[i+1]),low=digit(raw[i+2]);if(high<0||low<0)return false;
-            char value=(char)((high<<4)|low);if(value=='\0')return false;
-            decoded+=value;i+=2;
-        }else decoded+=raw[i];
-    }
-    return toUtf8(toWide(decoded))==decoded;
-}
-struct ParsedUrlQuery {string address;std::vector<KeyValueEntry> entries;bool hasQuery=false,complete=true;};
-ParsedUrlQuery parseUrlQuery(const string& raw) {
-    ParsedUrlQuery parsed;parsed.address=raw;
-    size_t fragmentAt=raw.find('#'),queryAt=raw.find('?');
-    if(queryAt==string::npos||(fragmentAt!=string::npos&&queryAt>fragmentAt))return parsed;
-    parsed.hasQuery=true;
-    string query=raw.substr(queryAt+1,(fragmentAt==string::npos?raw.size():fragmentAt)-queryAt-1);
-    if(query.empty()||query.back()=='&'){parsed.complete=false;return parsed;}
-    for(size_t start=0;start<query.size();){
-        size_t end=query.find('&',start);if(end==string::npos)end=query.size();
-        if(end==start){parsed.complete=false;return parsed;}
-        string pair=query.substr(start,end-start);size_t equals=pair.find('=');
-        string key,value;
-        if(!decodeUrlQueryPart(pair.substr(0,equals),key)||key.empty()||
-           (equals!=string::npos&&!decodeUrlQueryPart(pair.substr(equals+1),value))){parsed.complete=false;return parsed;}
-        parsed.entries.push_back({true,std::move(key),std::move(value)});
-        start=end+1;
-    }
-    parsed.address=raw.substr(0,queryAt)+(fragmentAt==string::npos?string():raw.substr(fragmentAt));
-    return parsed;
-}
 string effectiveRequestUrl(const ApiRequest& request) {
     ParsedUrlQuery draft=parseUrlQuery(request.url);
     if(draft.hasQuery&&!draft.complete)return request.url;
@@ -1849,63 +1756,10 @@ void showEffectiveRequestUrl(const ApiRequest& request) {
     wstring effective=toWide(address);if(textOf(gUrl)==effective)return;
     bool wasLoading=gLoadingEditor;gLoadingEditor=true;setText(gUrl,effective);gLoadingEditor=wasLoading;
 }
-template<class Request>
-void normalizeStoredUrlQuery(Request& request) {
-    ParsedUrlQuery parsed=parseUrlQuery(request.url);
-    if(!parsed.hasQuery||!parsed.complete)return;
-    parsed.entries.insert(parsed.entries.end(),request.query.begin(),request.query.end());
-    request.url=std::move(parsed.address);request.query=std::move(parsed.entries);
-}
-void normalizeWorkspaceUrlQueries(AppData& data) {
-    std::function<void(ApiFolder&)> normalizeFolder=[&](ApiFolder& folder){
-        for(auto& request:folder.requests){
-            normalizeStoredUrlQuery(*request);
-            for(auto& requestCase:request->cases)normalizeStoredUrlQuery(*requestCase);
-        }
-        for(auto& child:folder.children)normalizeFolder(*child);
-    };
-    for(auto& folder:data.folders)normalizeFolder(*folder);
-}
 void acceptEditedUrl(const wstring& visible,ApiRequest& request) {
-    ParsedUrlQuery parsed=parseUrlQuery(toUtf8(visible));
-    if(!parsed.hasQuery){
-        request.url=toUtf8(visible);
-        request.query.erase(std::remove_if(request.query.begin(),request.query.end(),
-            [](const KeyValueEntry& entry){return entry.enabled;}),request.query.end());
-    }
-    else if(!parsed.complete){
-        // Keep the last complete table while the user is still typing a query.
-        // The raw draft is displayed and sent without appending those rows.
-        request.url=toUtf8(visible);
-    }
-    else {
-        // Disabled rows are absent from the URL, so retain them and carry
-        // metadata across edits to visible rows with the same key.
-        std::vector<KeyValueEntry> oldEnabled;
-        for(const auto& entry:request.query)if(entry.enabled)oldEnabled.push_back(entry);
-        std::vector<bool> used(oldEnabled.size(),false);
-        for(size_t row=0;row<parsed.entries.size();++row){
-            auto& entry=parsed.entries[row];
-            size_t match=oldEnabled.size();
-            if(row<oldEnabled.size()&&!used[row]&&oldEnabled[row].key==entry.key)match=row;
-            if(match==oldEnabled.size())for(size_t i=0;i<oldEnabled.size();++i)
-                if(!used[i]&&oldEnabled[i].key==entry.key&&oldEnabled[i].value==entry.value){match=i;break;}
-            if(match==oldEnabled.size())for(size_t i=0;i<oldEnabled.size();++i)
-                if(!used[i]&&oldEnabled[i].key==entry.key){match=i;break;}
-            if(match<oldEnabled.size()){
-                used[match]=true;entry.type=oldEnabled[match].type;entry.description=oldEnabled[match].description;
-            }
-        }
-        std::vector<KeyValueEntry> merged;merged.reserve(request.query.size()+parsed.entries.size());
-        size_t next=0;
-        for(const auto& old:request.query){
-            if(!old.enabled)merged.push_back(old);
-            else if(next<parsed.entries.size())merged.push_back(std::move(parsed.entries[next++]));
-        }
-        while(next<parsed.entries.size())merged.push_back(std::move(parsed.entries[next++]));
-        request.url=std::move(parsed.address);
-        request.query=std::move(merged);
-    }
+    updateRequestUrl(request, toUtf8(visible));
+    if (!gRenderedSearch.empty() && selectedTab() && !selectedTab()->requestCase)
+        gSidebar.markEdited(&request);
     if(gEditorPage==0&&!sameEntries(readEntryList(gKvList),request.query)){
         bool wasEmpty=ListView_GetItemCount(gKvList)<=1;
         fillEntryList(gKvList,request.query);
@@ -1915,33 +1769,137 @@ void acceptEditedUrl(const wstring& visible,ApiRequest& request) {
     }
 }
 
+// The active tab owns the editor until saveEditor flushes it. Coalesce typing
+// and undo notifications, but never let an operation consume a stale draft.
+void syncBodyDraft(TabState& tab, bool forceRead = false) {
+    if (gLoadingEditor || (!tab.bodyPending && !forceRead)) return;
+    auto& request = tab.caseSnapshot ? *tab.caseSnapshot : *tab.request;
+    request.body = toUtf8(textOf(gBody));
+    tab.bodyPending = false;
+}
 void saveEditor(bool updateBodyType=true) {
     if(gLoadingEditor)return;auto tab=selectedTab();if(!tab)return;auto& r=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
     string previousMethod=r.method;wstring method=trimWide(textOf(gMethod));if(!method.empty())r.method=toUtf8(method);
-    if(updateBodyType){int bodyType=(int)SendMessageW(gBodyType,CB_GETCURSEL,0,0);const char* types[]={"None","JSON","Form URL Encoded","Multipart Form Data","Raw"};if(bodyType>=0&&bodyType<5)r.bodyType=types[bodyType];}r.body=toUtf8(textOf(gBody));
+    if (updateBodyType) {
+        const int type = (int)SendMessageW(gBodyType, CB_GETCURSEL, 0, 0);
+        const char* types[] = {"None","JSON","Form URL Encoded","Multipart Form Data","Raw"};
+        if (type >= 0 && type < 5) r.bodyType = types[type];
+    }
+    // Rich Edit sends EN_CHANGE for edits, undo and redo. Only the fallback
+    // multiline EDIT needs a full read after programmatic text changes.
+    syncBodyDraft(*tab, !gRichEditModule);
     if(gEditorPage==0){auto entries=readEntryList(gKvList);if(!sameEntries(r.query,entries)){
         ParsedUrlQuery draft=parseUrlQuery(r.url);
         if(draft.hasQuery&&!draft.complete){
             size_t queryAt=r.url.find('?'),fragmentAt=r.url.find('#');
             r.url=r.url.substr(0,queryAt)+(fragmentAt==string::npos?string():r.url.substr(fragmentAt));
+            if (!gRenderedSearch.empty() && !tab->requestCase) gSidebar.markEdited(&r);
         }
         bool heightChanged=r.query.empty()!=entries.empty()&&!gData.requestPanelHeightManual;
         r.query=std::move(entries);showEffectiveRequestUrl(r);
         if(heightChanged){RECT client{};GetClientRect(gWindow,&client);layout(client.right,client.bottom);}
     }}
     else if(gEditorPage==1)r.headers=readEntryList(gKvList);else if(gEditorPage==2&&(r.bodyType=="Form URL Encoded"||r.bodyType=="Multipart Form Data"))r.formFields=readEntryList(gKvList);
-    if(previousMethod!=r.method)refreshRequestTabs();
+    if (previousMethod != r.method) {
+        if (!gRenderedSearch.empty() && !tab->requestCase) gSidebar.markEdited(&r);
+        refreshRequestTabs();
+    }
 }
-bool saveNow(bool feedback=false) {
+void includeTab(SaveSelection& selection, const TabState& tab) {
+    if (tab.requestCase) selection.cases.insert(tab.requestCase->id);
+    else selection.requests.insert(tab.request->id);
+}
+
+// Case tabs edit a separate request snapshot. Only expose the requested
+// snapshots to the transaction. On failure the drafts stay in their tabs.
+using StagedCases = std::vector<std::pair<ApiRequestCase*, ApiRequestCase>>;
+StagedCases stageCases(const SaveSelection& selection) {
+    StagedCases originals;
+    for (const auto& tab : gTabs) {
+        auto* item = tab->requestCase;
+        if (!item || (!selection.all && !selection.cases.count(item->id))) continue;
+        ApiRequestCase draft;
+        draft.id = item->id;
+        RequestContent::from(*tab->caseSnapshot).apply(draft);
+        draft.responseSummary = toUtf8(tab->responseSummary);
+        draft.responseBody = tab->responseBody;
+        draft.responseHeaders = tab->responseHeaders;
+        originals.emplace_back(item, std::move(*item));
+        *item = std::move(draft);
+    }
+    return originals;
+}
+
+void unstageCases(StagedCases& originals) {
+    for (auto& [item, previous] : originals) *item = std::move(previous);
+}
+
+void offerConflictCopy() {
+    SavePromptScope promptScope;
+    TASKDIALOG_BUTTON buttons[]={{IDYES,L"另存副本"},{IDCANCEL,L"返回编辑"}};
+    TASKDIALOGCONFIG config{};config.cbSize=sizeof(config);config.hwndParent=gWindow;
+    config.pszWindowTitle=L"保存冲突";config.pszMainIcon=TD_WARNING_ICON;
+    config.pszMainInstruction=L"磁盘上的工作区已被修改或删除";
+    config.pszContent=L"本次保存已停止。可以将整个工作区（包括所有未保存的标签）另存为独立的 JSON 文件，再重新打开工作区核对内容。";
+    config.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_POSITION_RELATIVE_TO_WINDOW;
+    config.cButtons=2;config.pButtons=buttons;config.nDefaultButton=IDCANCEL;
+    int choice=IDCANCEL;
+    if(SUCCEEDED(gServices.showTaskDialog(&config,&choice,nullptr,nullptr))&&choice==IDYES){
+        SaveSelection all;
+        all.all = true;
+        auto drafts = stageCases(all);
+        auto path=gServices.saveConflictCopy(gData);
+        unstageCases(drafts);
+        wstring message=path.empty()?L"无法另存副本，请检查目录权限。":L"已保存副本，原工作区保持不变。\r\n"+path;
+        MessageBoxW(gWindow,message.c_str(),L"另存副本",MB_OK|(path.empty()?MB_ICONWARNING:MB_ICONINFORMATION));
+    }
+}
+enum class TreeUpdate { Repaint, Rebuild };
+
+bool saveSelection(SaveSelection selection, bool feedback, TreeUpdate treeUpdate=TreeUpdate::Repaint) {
+    if(!workspaceReady())return false;
     if(gCellEditor)commitCellEditor();saveEditor();syncVisibleFolderExpansionState();
-    for(auto& tab:gTabs)if(tab->requestCase)caseContent(*tab).apply(*tab->requestCase);
-    if(gServices.saveData(gData)){
-        gSavedContent=WorkspaceContent::from(gData);gSaveFailed=false;updateDirtyStatus();
-        if(auto tab=selectedTab();tab&&tab->validation==L"保存失败：无法写入本地数据文件。") {tab->validation.clear();setValidationText(L"");}
-        rebuildTree();if(feedback)showSaveFeedback(true);else setText(gSave,L"保存");return true;
+    // The legacy JSON fixture can only replace an entire workspace.
+    if (!gServices.saveChanges) selection.all = true;
+    auto drafts = stageCases(selection);
+    const auto delta = planSave(gData, gSavedContent, selection);
+    const auto result = gServices.saveChanges ? gServices.saveChanges(gData, delta) : gServices.saveData(gData);
+    if (result == WorkspaceSave::Saved) acceptSave(gSavedContent, delta);
+    else unstageCases(drafts);
+    // Search membership follows the displayed drafts, even after a failed
+    // save or a URL edit that reverted to its last persisted value.
+    refreshSidebar(treeUpdate == TreeUpdate::Rebuild);
+    if(result==WorkspaceSave::Saved){
+        gSaveFailed=false;updateDirtyStatus();
+        for(auto& tab:gTabs)if(tab->validation.rfind(L"保存失败：",0)==0){
+            if (!selection.all && !(tab->requestCase ? selection.cases.count(tab->requestCase->id)
+                                                     : selection.requests.count(tab->request->id))) continue;
+            tab->validation.clear();if(tab==selectedTab())setValidationText(L"");
+        }
+        if(feedback)showSaveFeedback(true);else setText(gSave,L"保存");return true;
     }
     gSaveFailed=true;updateDirtyStatus();showSaveFeedback(false);
-    if(auto tab=selectedTab()){tab->jsonCheck=JsonCheck::None;tab->validation=L"保存失败：无法写入本地数据文件。";setValidationText(tab->validation);}return false;
+    wstring message=L"保存失败：无法写入本地数据文件，请检查文件占用和目录权限。";
+    if(result==WorkspaceSave::Conflict)message=L"保存失败：工作区已在其他位置更改，当前编辑已保留。";
+    if(result==WorkspaceSave::BackupFailed)message=L"保存失败：无法备份原工作区，请检查文件占用和磁盘空间。";
+    if(auto tab=selectedTab()){tab->jsonCheck=JsonCheck::None;tab->validation=message;setValidationText(message);}
+    if(result==WorkspaceSave::Conflict)offerConflictCopy();
+    else if(!selectedTab())MessageBoxW(gWindow,message.c_str(),L"保存失败",MB_OK|MB_ICONWARNING);
+    return false;
+}
+bool saveNow(bool feedback=false, TreeUpdate treeUpdate=TreeUpdate::Repaint) {
+    SaveSelection selection;
+    if (const auto tab = selectedTab()) includeTab(selection, *tab);
+    return saveSelection(std::move(selection), feedback, treeUpdate);
+}
+bool saveAll() {
+    SaveSelection selection;
+    selection.all = true;
+    return saveSelection(std::move(selection), true);
+}
+void saveShortcut() {
+    if (GetKeyState(VK_SHIFT) < 0) saveAll();
+    else saveNow(true);
 }
 void scheduleSave() {
     SetTimer(gWindow,DIRTY_TIMER,120,nullptr);
@@ -1967,15 +1925,8 @@ void captureView() {
     tab->horizontalScroll=GetScrollPos(gResponseBody,SB_HORZ);
     if(gRichEditModule)SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&tab->responseScroll);
 }
-// Rich Edit character positions use a single CR for each paragraph. Read that
-// same representation for coloring, hit testing and search selection offsets.
 wstring codeEditorText(HWND editor) {
-    if(!gRichEditModule)return textOf(editor);
-    GETTEXTLENGTHEX length{GTL_NUMCHARS|GTL_PRECISE,1200};
-    auto count=(size_t)SendMessageW(editor,EM_GETTEXTLENGTHEX,(WPARAM)&length,0);
-    wstring value(count+1,L'\0');GETTEXTEX get{};get.cb=(DWORD)(value.size()*sizeof(wchar_t));get.codepage=1200;
-    auto copied=SendMessageW(editor,EM_GETTEXTEX,(WPARAM)&get,(LPARAM)value.data());
-    value.resize((size_t)copied);return value;
+    return gRichEditModule ? codeEditor::richText(editor) : textOf(editor);
 }
 wstring responseText(){return codeEditorText(gResponseBody);}
 void updateCodeEditorInsets(HWND editor) {
@@ -1983,80 +1934,26 @@ void updateCodeEditorInsets(HWND editor) {
     rect.left+=px(12);rect.top+=px(9);rect.right=std::max(rect.left+1,rect.right-px(12));rect.bottom=std::max(rect.top+1,rect.bottom-px(9));
     SendMessageW(editor,EM_SETRECTNP,0,(LPARAM)&rect);
 }
-void styleCodeEditor(HWND editor,bool json) {
-    if(!gRichEditModule)return;
-    CHARFORMAT2W format{};format.cbSize=sizeof(format);format.dwMask=CFM_COLOR|CFM_BOLD|CFM_BACKCOLOR;format.crTextColor=COLOR_PRIMARY;format.dwEffects=CFE_AUTOBACKCOLOR;
-    SendMessageW(editor,EM_SETCHARFORMAT,SCF_ALL,(LPARAM)&format);
-    format.dwMask=CFM_COLOR|CFM_BOLD;format.dwEffects=0;
-    PARAFORMAT2 paragraph{};paragraph.cbSize=sizeof(paragraph);paragraph.dwMask=PFM_LINESPACING;paragraph.bLineSpacingRule=5;paragraph.dyLineSpacing=24;
-    SendMessageW(editor,EM_SETSEL,0,-1);SendMessageW(editor,EM_SETPARAFORMAT,0,(LPARAM)&paragraph);
-    // Bound per-token native messages for large request and response bodies.
-    if(json&&GetWindowTextLengthW(editor)<=512*1024){
-        wstring text=codeEditorText(editor);size_t first=text.find_first_not_of(L" \t\r\n");
-        if(first!=wstring::npos&&(text[first]==L'{'||text[first]==L'[')){
-            size_t spans=0;
-            for(size_t i=0;i<text.size()&&spans<20000;){
-                size_t start=i;COLORREF color=RGB(100,116,139);bool bold=false;
-                if(text[i]==L'"'){
-                    ++i;while(i<text.size()){if(text[i]==L'\\'){i=std::min(text.size(),i+2);continue;}if(text[i++]==L'"')break;}
-                    size_t next=text.find_first_not_of(L" \t\r\n",i);bold=next!=wstring::npos&&text[next]==L':';color=bold?RGB(29,78,160):RGB(21,128,61);
-                }else if(text[i]==L'-'||(text[i]>=L'0'&&text[i]<=L'9')){
-                    ++i;while(i<text.size()&&((text[i]>=L'0'&&text[i]<=L'9')||text[i]==L'.'||text[i]==L'e'||text[i]==L'E'||text[i]==L'+'||text[i]==L'-'))++i;color=RGB(180,83,9);
-                }else if(text.compare(i,4,L"true")==0||text.compare(i,4,L"null")==0){i+=4;color=RGB(126,34,206);}
-                else if(text.compare(i,5,L"false")==0){i+=5;color=RGB(126,34,206);}
-                else {++i;continue;}
-                format.crTextColor=color;format.dwEffects=bold?CFE_BOLD:0;
-                SendMessageW(editor,EM_SETSEL,(WPARAM)start,(LPARAM)i);SendMessageW(editor,EM_SETCHARFORMAT,SCF_SELECTION,(LPARAM)&format);++spans;
-            }
-        }
-    }
-}
 void updateBodyAppearance() {
-    KillTimer(gWindow,BODY_STYLE_TIMER);
-    if(!gRichEditModule||gStylingBody||gBodyImeComposing)return;
-    auto tab=selectedTab();if(!tab)return;
-    IUnknown* richEdit=nullptr;ITextDocument* document=nullptr;
-    SendMessageW(gBody,EM_GETOLEINTERFACE,0,(LPARAM)&richEdit);
-    if(richEdit){richEdit->QueryInterface(__uuidof(ITextDocument),(void**)&document);richEdit->Release();}
-    if(!document)return;
-    // Syntax colors are presentation, not edits: keep the user's undo/redo history intact.
-    if(FAILED(document->Undo(tomSuspend,nullptr))){document->Release();return;}
-    gStylingBody=true;
-    CHARRANGE selection{};POINT scroll{};
-    SendMessageW(gBody,EM_EXGETSEL,0,(LPARAM)&selection);SendMessageW(gBody,EM_GETSCROLLPOS,0,(LPARAM)&scroll);
-    const LRESULT modified=SendMessageW(gBody,EM_GETMODIFY,0,0);
-    const LRESULT eventMask=SendMessageW(gBody,EM_SETEVENTMASK,0,0);
-    const bool visible=(GetWindowLongPtrW(gBody,GWL_STYLE)&WS_VISIBLE)!=0;
-    if(visible)SendMessageW(gBody,WM_SETREDRAW,FALSE,0);
-    auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
-    styleCodeEditor(gBody,request.bodyType=="JSON");
-    SendMessageW(gBody,EM_EXSETSEL,0,(LPARAM)&selection);SendMessageW(gBody,EM_SETSCROLLPOS,0,(LPARAM)&scroll);
-    SendMessageW(gBody,EM_SETMODIFY,modified,0);SendMessageW(gBody,EM_SETEVENTMASK,0,eventMask);
-    document->Undo(tomResume,nullptr);document->Release();gStylingBody=false;
-    if(visible){SendMessageW(gBody,WM_SETREDRAW,TRUE,0);InvalidateRect(gBody,nullptr,FALSE);}
-}
-struct PlainBodyStream {const char* data;size_t remaining;};
-DWORD CALLBACK readPlainBody(DWORD_PTR cookie,LPBYTE buffer,LONG count,LONG* copied) {
-    auto& source=*(PlainBodyStream*)cookie;*copied=(LONG)std::min(source.remaining,(size_t)count);
-    std::memcpy(buffer,source.data,(size_t)*copied);source.data+=*copied;source.remaining-=(size_t)*copied;return 0;
+    KillTimer(gWindow, BODY_STYLE_TIMER);
+    if (!gRichEditModule || gStylingBody || gBodyImeComposing) return;
+    auto tab = selectedTab();
+    if (!tab) return;
+    syncBodyDraft(*tab);
+    const auto& request = tab->caseSnapshot ? *tab->caseSnapshot : *tab->request;
+    gStylingBody = true;
+    codeEditor::restyleEditable(gBody, request.bodyType == "JSON", COLOR_PRIMARY);
+    gStylingBody = false;
 }
 LRESULT CALLBACK bodyEditorProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR) {
     if(message==WM_IME_STARTCOMPOSITION){gBodyImeComposing=true;KillTimer(gWindow,BODY_STYLE_TIMER);}
     if(message==WM_IME_ENDCOMPOSITION){
         LRESULT result=DefSubclassProc(h,message,w,l);gBodyImeComposing=false;
+        if (auto tab = selectedTab(); tab && tab->bodyPending) scheduleSave();
         SetTimer(gWindow,BODY_STYLE_TIMER,160,nullptr);return result;
     }
     if(gRichEditModule&&message==WM_SETTEXT){
-        // Explicit plain-text streaming keeps Raw RTF headers literal and loads
-        // existing bodies without truncating them to the interactive input limit.
-        const wchar_t* value=l?(const wchar_t*)l:L"";size_t length=wcslen(value);
-        const LRESULT limit=SendMessageW(h,EM_GETLIMITTEXT,0,0);
-        if(length>(size_t)limit)SendMessageW(h,EM_EXLIMITTEXT,0,(LPARAM)length);
-        PlainBodyStream source{(const char*)value,length*sizeof(wchar_t)};EDITSTREAM stream{};
-        stream.dwCookie=(DWORD_PTR)&source;stream.pfnCallback=readPlainBody;
-        SendMessageW(h,EM_STREAMIN,SF_TEXT|SF_UNICODE,(LPARAM)&stream);
-        if(length>(size_t)limit)SendMessageW(h,EM_EXLIMITTEXT,0,limit);
-        SendMessageW(h,EM_SETSEL,0,0);SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);SendMessageW(h,EM_SETMODIFY,FALSE,0);return stream.dwError==0;
+        return codeEditor::loadPlainText(h, l ? reinterpret_cast<const wchar_t*>(l) : L"");
     }
     if(gRichEditModule&&message==WM_PASTE)return SendMessageW(h,EM_PASTESPECIAL,CF_UNICODETEXT,0);
     if(message==WM_KEYDOWN&&GetKeyState(VK_CONTROL)<0&&w=='A'){SendMessageW(h,EM_SETSEL,0,-1);return 0;}
@@ -2064,13 +1961,12 @@ LRESULT CALLBACK bodyEditorProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR i
     return DefSubclassProc(h,message,w,l);
 }
 void displayResponse(const wstring& value,bool pretty) {
-    gResponseHighlights.clear();gResponseHighlightLength=0;gResponseHighlightCurrent=wstring::npos;
+    gResponseSearch.reset();
     SendMessageW(gResponseBody,WM_SETREDRAW,FALSE,0);setText(gResponseBody,value);
-    styleCodeEditor(gResponseBody,pretty);
+    if (gRichEditModule) codeEditor::style(gResponseBody, pretty, COLOR_PRIMARY);
     if(gRichEditModule){
         SendMessageW(gResponseBody,EM_SETSEL,0,0);SendMessageW(gResponseBody,EM_EMPTYUNDOBUFFER,0,0);
     }
-    gResponseSearchText=responseText();for(auto& c:gResponseSearchText)c=static_cast<wchar_t>(towlower(c));
     updateCodeEditorInsets(gResponseBody);SendMessageW(gResponseBody,WM_SETREDRAW,TRUE,0);InvalidateRect(gResponseBody,nullptr,TRUE);
 }
 void updateResponseSummary() {
@@ -2096,7 +1992,8 @@ void showResponsePage() {
     bool showFind=gResponsePage==0&&gResponseFindVisible;
     setVisible(gResponseFindPanel,showFind);setVisible(gFindStatus,showFind);
     if(gResponsePage==0){
-        displayResponse(toWide(tab->rawView?tab->responseRaw:tab->responsePretty),!tab->rawView);
+        const auto& body = tab->responseBody;
+        displayResponse(toWide(tab->rawView ? body.raw() : body.formatted()), !tab->rawView);
         setText(gResponseMode,tab->rawView?L"原始":L"格式化");
         TOOLINFOW modeTip{sizeof(modeTip)};modeTip.uFlags=TTF_IDISHWND|TTF_SUBCLASS;modeTip.hwnd=gWindow;modeTip.uId=(UINT_PTR)gResponseMode;
         modeTip.lpszText=(LPWSTR)(tab->rawView?L"响应显示方式：原始（点击切换）":L"响应显示方式：格式化（点击切换）");
@@ -2107,7 +2004,10 @@ void showResponsePage() {
             SendMessageW(gResponseBody,EM_LINESCROLL,0,tab->firstVisibleLine);
             SendMessageW(gResponseBody,WM_HSCROLL,MAKEWPARAM(SB_THUMBPOSITION,tab->horizontalScroll),0);
         }
-    }else fillEntryList(gResponseHeaders,tab->responseHeaders,false);
+    } else {
+        gResponseSearch.reset();
+        fillEntryList(gResponseHeaders,tab->responseHeaders,false);
+    }
     bool hasResponse=!tab->responseSummary.empty();
     EnableWindow(gResponseMode,hasResponse);
     updateResponseSummary();
@@ -2122,10 +2022,17 @@ void loadEditor() {
     for(HWND control:{gRequestTabs,gMethod,gUrlFrame,gUrlHost,gUrl,gSave,gSaveMore,gSend,gCancel,gEditorTabs,gSummary,gResponseTabs})EnableWindow(control,active);
     setVisible(gEmptyTitle,!active);setVisible(gEmptyHelp,!active);setVisible(gEmptyNewRequest,!active);
     for(HWND control:{gMethod,gUrlFrame,gUrlHost,gUrl,gSaveMore,gEditorTabs,gKvList,gBodyType,gFormat,gCompress,gBody,gValidation,gSummary,gResponseTabs,gResponseBody,gResponseHeaders,gBodyNone,gResponseMode,gResponseModeDivider,gResponseFind})setVisible(control,active);
-    EnableWindow(gSave,TRUE);setVisible(gSave,true);
-    if(!active){gDisplayedTab.reset();setVisible(gResponseFindPanel,false);setVisible(gFindStatus,false);setVisible(gSend,false);setVisible(gCancel,false);setText(gUrl,L"");setText(gResponseBody,L"");gLoadingEditor=false;return;}
+    EnableWindow(gSave,workspaceReady());setVisible(gSave,true);
+    EnableWindow(gSaveMore,workspaceReady());setVisible(gSaveMore,workspaceReady());
+    if (textOf(gSave) == L"已保存") {
+        KillTimer(gWindow, SAVE_FEEDBACK_TIMER);
+        setText(gSave, L"保存");
+    }
+    EnableWindow(gUrlHost,active&&gEnvironmentsReady);
+    if(!active){gResponseSearch.reset();gDisplayedTab.reset();setVisible(gResponseFindPanel,false);setVisible(gFindStatus,false);setVisible(gSend,false);setVisible(gCancel,false);setText(gUrl,L"");setText(gResponseBody,L"");gLoadingEditor=false;return;}
     gEditorPage=tab->editorPage;gResponsePage=tab->responsePage;gResponseFindVisible=tab->findVisible;gResponseFindQuery=tab->findQuery;gResponseFindPosition=tab->findPosition;
     TabCtrl_SetCurSel(gEditorTabs,gEditorPage);TabCtrl_SetCurSel(gResponseTabs,gResponsePage);setText(gResponseFindEdit,tab->findQuery);setText(gFindStatus,tab->findStatus);
+    tab->bodyPending=false;
     auto& r=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;normalizeStoredUrlQuery(r);
     selectComboText(gMethod,toWide(r.method));showEffectiveRequestUrl(r);
     int type=0;const char* types[]={"None","JSON","Form URL Encoded","Multipart Form Data","Raw"};for(int i=0;i<5;++i)if(r.bodyType==types[i])type=i;SendMessageW(gBodyType,CB_SETCURSEL,type,0);setText(gBody,toWide(r.body));updateBodyAppearance();
@@ -2139,7 +2046,11 @@ void openRequest(ApiRequest* request,ApiRequestCase* requestCase=nullptr) {
     if(requestCase){
         tab->caseSnapshot=std::make_unique<ApiRequest>();tab->caseSnapshot->id=request->id;tab->caseSnapshot->name=requestCase->name;tab->caseSnapshot->method=requestCase->method;tab->caseSnapshot->url=requestCase->url;
         tab->caseSnapshot->query=requestCase->query;tab->caseSnapshot->headers=requestCase->headers;tab->caseSnapshot->bodyType=requestCase->bodyType;tab->caseSnapshot->body=requestCase->body;tab->caseSnapshot->formFields=requestCase->formFields;
-        tab->responseRaw=requestCase->responseRaw;tab->responsePretty=requestCase->responsePretty;tab->responseHeaders=requestCase->responseHeaders;tab->summary=toWide(requestCase->responseSummary);tab->responseSummary=tab->summary;tab->statusCode=(unsigned)wcstoul(tab->summary.c_str(),nullptr,10);
+        tab->responseBody = requestCase->responseBody;
+        tab->responseHeaders = requestCase->responseHeaders;
+        tab->summary = toWide(requestCase->responseSummary);
+        tab->responseSummary = tab->summary;
+        tab->statusCode = (unsigned)wcstoul(tab->summary.c_str(), nullptr, 10);
     }
     gTabs.push_back(tab);for(int& row:gSelectedEntryRows)row=-1;gSelectedTab=(int)gTabs.size()-1;gSelectedFolder=findFolderForRequest(request);refreshRequestTabs();loadEditor();selectTreeTab(tab);
 }
@@ -2161,19 +2072,28 @@ void closeTabRange(int contextIndex,int command) {
             command==IDM_TAB_CLOSE_OTHERS?i!=contextIndex:command==IDM_TAB_CLOSE_LEFT?i<contextIndex:i>contextIndex;
         if(target)targets.push_back(gTabs[(size_t)i]);
     }
-    // Discarding a newly created parent also removes its cases; include their tabs in the one prompt.
-    auto initial=targets;
-    for(const auto& target:initial)if(!target->requestCase&&!gSavedContent.requests.count(target->request->id))
-        for(const auto& tab:gTabs)if(tab->request==target->request&&std::find(targets.begin(),targets.end(),tab)==targets.end())targets.push_back(tab);
     size_t dirty=0;for(const auto& tab:targets)if(tabDirty(*tab))++dirty;
     int choice=IDNO;
     if(dirty){
-        choice=askSaveChanges(L"关闭前处理未保存修改",std::to_wstring(dirty)+L" 个目标标签有未保存修改。保存全部会同时保存其他标签和目录修改。\n放弃只恢复目标内容；未保存的新建接口及其用例会被移除。");
+        choice=askSaveChanges(L"关闭前处理未保存修改",std::to_wstring(dirty)+L" 个目标标签有未保存修改。保存会提交这些标签及目录结构变更，其他标签的草稿会保留。\n放弃会移除未保存的新建接口及其用例。");
         if(choice==IDCANCEL)return;
-        if(choice==IDYES&&!saveNow(true))return;
+        if (choice == IDYES) {
+            SaveSelection selection;
+            for (const auto& tab : targets) includeTab(selection, *tab);
+            if (!saveSelection(std::move(selection), false)) return;
+        }
     }
     std::unordered_set<ApiRequest*> removeRequests;bool treeChanged=false;
     if(choice==IDNO){
+        // Only discarding a new parent requires closing the other case tabs.
+        // Saving the parent must leave their in-progress edits alone.
+        const auto initial = targets;
+        for (const auto& target : initial) {
+            if (target->requestCase || gSavedContent.requests.count(target->request->id)) continue;
+            for (const auto& tab : gTabs)
+                if (tab->request == target->request && std::find(targets.begin(), targets.end(), tab) == targets.end())
+                    targets.push_back(tab);
+        }
         for(const auto& tab:targets){
             if(tabDirty(*tab))treeChanged=true;
             if(tab->requestCase){
@@ -2226,12 +2146,12 @@ void showCreateMenu() {
 void renameFolder(ApiFolder* folder) {
     if(!folder)return;wstring result;
     if(!prompt(L"重命名目录",L"请输入新的目录名称：",toWide(folder->name),result))return;
-    folder->name=toUtf8(result);gSelectedFolder=folder;rebuildTree();selectTreeValue(NodeRef::Kind::Folder,folder);setSaveStatus(L"未保存");
+    folder->name=toUtf8(result);gSelectedFolder=folder;refreshRenamedNode(folder);selectTreeValue(NodeRef::Kind::Folder,folder);setSaveStatus(L"未保存");
 }
 void renameRequest(ApiRequest* request) {
     if(!request)return;wstring result;
     if(!prompt(L"重命名接口",L"请输入新的接口名称：",toWide(request->name),result))return;
-    request->name=toUtf8(result);rebuildTree();selectTreeValue(NodeRef::Kind::Request,request);refreshRequestTabs();setSaveStatus(L"未保存");
+    request->name=toUtf8(result);refreshRenamedNode(request);selectTreeValue(NodeRef::Kind::Request,request);refreshRequestTabs();setSaveStatus(L"未保存");
 }
 void renameSelection() {
     if(!gTreeSelection)return;
@@ -2245,7 +2165,7 @@ void renameSelection() {
         if(item->name==toUtf8(name))return;
         item->name=toUtf8(name);
         for(auto& tab:gTabs)if(tab->requestCase==item)tab->caseSnapshot->name=item->name;
-        rebuildTree();selectTreeValue(NodeRef::Kind::Case,item);refreshRequestTabs();updateDirtyStatus();
+        refreshRenamedNode(item);selectTreeValue(NodeRef::Kind::Case,item);refreshRequestTabs();updateDirtyStatus();
     }
 }
 void deleteRequest(ApiRequest* request) {
@@ -2272,6 +2192,9 @@ void deleteFolder(ApiFolder* folder) {
     if(!gSelectedFolder)gSelectedFolder=gData.folders.front().get();rebuildTree();selectTreeValue(NodeRef::Kind::Folder,gSelectedFolder);setSaveStatus(L"未保存");
 }
 void duplicateRequest(ApiRequest* request) {
+    // The tree context menu can duplicate the active request directly.
+    if (auto tab = selectedTab(); tab && tab->request == request && !tab->requestCase)
+        syncBodyDraft(*tab, !gRichEditModule);
     auto folder=findFolderForRequest(request);if(!folder)return;auto copy=cloneRequest(*request);ApiRequest* pointer=copy.get();auto position=std::find_if(folder->requests.begin(),folder->requests.end(),[&](const auto& item){return item.get()==request;});
     folder->requests.insert(position==folder->requests.end()?folder->requests.end():position+1,std::move(copy));rebuildTree();openRequest(pointer);setSaveStatus(L"未保存");
 }
@@ -2301,15 +2224,27 @@ void showTreeMenu(POINT point) {
     if(gTreeSelection->kind==NodeRef::Kind::Folder){AppendMenuW(menu,MF_STRING,IDM_FOLDER_ADD_REQUEST,L"＋ 新增接口");AppendMenuW(menu,MF_STRING,IDM_FOLDER_ADD_CHILD,L"＋ 新增子目录");AppendMenuW(menu,MF_SEPARATOR,0,nullptr);if(gImporting&&((ApiFolder*)gTreeSelection->value)->id==gImportFolderId)AppendMenuW(menu,gImportCancel?MF_GRAYED:MF_STRING,IDM_CANCEL_IMPORT,L"取消导入");else AppendMenuW(menu,gImporting?MF_GRAYED:MF_STRING,IDM_FOLDER_IMPORT,L"导入 OpenAPI/Swagger");AppendMenuW(menu,MF_SEPARATOR,0,nullptr);AppendMenuW(menu,MF_STRING,IDM_FOLDER_RENAME,L"重命名\tF2");AppendMenuW(menu,MF_STRING,IDM_FOLDER_DELETE,L"删除目录\tDelete");}
     else if(gTreeSelection->kind==NodeRef::Kind::Request){AppendMenuW(menu,MF_STRING,IDM_REQUEST_OPEN,L"打开接口");AppendMenuW(menu,MF_STRING,IDM_REQUEST_RENAME,L"重命名\tF2");AppendMenuW(menu,MF_STRING,IDM_REQUEST_DUPLICATE,L"复制接口\tCtrl+D");AppendMenuW(menu,gData.folders.size()>1?MF_STRING:MF_GRAYED,IDM_REQUEST_MOVE,L"移动接口");AppendMenuW(menu,MF_SEPARATOR,0,nullptr);AppendMenuW(menu,MF_STRING,IDM_REQUEST_DELETE,L"删除接口\tDelete");}
     else {AppendMenuW(menu,MF_STRING,IDM_REQUEST_OPEN,L"打开用例");AppendMenuW(menu,MF_STRING,IDM_REQUEST_RENAME,L"重命名\tF2");AppendMenuW(menu,MF_SEPARATOR,0,nullptr);AppendMenuW(menu,MF_STRING,IDM_CASE_DELETE,L"删除用例\tDelete");}
-    TrackPopupMenu(menu,TPM_RIGHTBUTTON,point.x,point.y,0,gWindow,nullptr);DestroyMenu(menu);
+    // The popup pumps messages. A pending filter may remove its target.
+    const auto kind = gTreeSelection->kind;
+    const auto value = gTreeSelection->value;
+    const auto command = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, point.x, point.y, 0, gWindow, nullptr);
+    DestroyMenu(menu);
+    if (command && gTreeSelection && gTreeSelection->kind == kind && gTreeSelection->value == value)
+        SendMessageW(gWindow, WM_COMMAND, command, 0);
 }
 void importOpenApi(ApiFolder* folder) {
     if(!folder||gImporting)return;wstring url;
     if(!prompt(L"导入 OpenAPI/Swagger",L"请输入 Swagger/OpenAPI JSON 地址：",L"https://localhost:7297/swagger/v1/swagger.json",url))return;
     gImporting=true;gImportCancel=false;gImportFolderId=folder->id;InvalidateRect(gTree,nullptr,FALSE);
     RequestSnapshot request;request.method="GET";request.url=toUtf8(url);
-    string targetId=folder->id;gImportWorker=std::thread([targetId=std::move(targetId),request=std::move(request)](){
-        auto download=new ImportDownload();download->targetId=targetId;download->sourceUrl=request.url;download->result=executeHttp(request,gImportCancel,&gImportRequest);PostMessageW(gWindow,WM_IMPORT_DONE,(WPARAM)download,0);
+    gImportWorker = std::thread([targetId = folder->id, request = std::move(request), window = gWindow]() {
+        auto download = std::make_unique<ImportDownload>();
+        download->targetId = targetId;
+        download->prepare(executeHttp(request, gImportCancel, &gImportRequest, ResponseMode::RawOnly,
+                                      HttpTimeouts::fromEnvironment()),
+                          request.url, gImportCancel);
+        auto* completed = download.release();
+        if (!PostMessageW(window, WM_IMPORT_DONE, (WPARAM)completed, 0)) delete completed;
     });
 }
 
@@ -2582,66 +2517,18 @@ void layoutResponseFindControls() {
     MoveWindow(gResponseFindClose,px(width-32),px(2),px(28),px(28),TRUE);
 }
 void updateResponseFindStatus() {
-    auto current=std::lower_bound(gResponseMatches.begin(),gResponseMatches.end(),gResponseFindPosition);
-    bool found=current!=gResponseMatches.end()&&*current==gResponseFindPosition;
+    const auto& matches = gResponseSearch.matches();
+    const size_t current = matches.indexOf(gResponseFindPosition);
+    const bool found = current != wstring::npos;
     wstring status=gResponseFindQuery.empty()?L"":L"未找到";
-    if(found)status=(gResponseFindWrapped?L"↻ ":L"")+std::to_wstring(current-gResponseMatches.begin()+1)+L" / "+std::to_wstring(gResponseMatches.size());
+    if(found)status=(gResponseFindWrapped?L"↻ ":L"")+std::to_wstring(current+1)+L" / "+std::to_wstring(matches.size());
     setText(gFindStatus,status);EnableWindow(gResponseFindPrev,found);EnableWindow(gResponseFindNext,found);
     layoutResponseFindControls();
     InvalidateRect(gFindStatus,nullptr,TRUE);
 }
 void paintResponseMatches() {
-    if(!gRichEditModule||gApplyingResponseHighlights)return;
-    std::vector<size_t> visible;
-    if(gResponseFindVisible&&gResponsePage==0&&!gResponseMatches.empty()){
-        // Only decorate visible portions of lines. Even a multi-megabyte raw
-        // line can have millions of matches outside the horizontal viewport.
-        RECT viewport{};SendMessageW(gResponseBody,EM_GETRECT,0,(LPARAM)&viewport);
-        if(viewport.right>viewport.left&&viewport.bottom>viewport.top){
-            POINTL bottom{viewport.right-1,viewport.bottom-1};
-            LRESULT lastChar=SendMessageW(gResponseBody,EM_CHARFROMPOS,0,(LPARAM)&bottom);
-            int firstLine=(int)SendMessageW(gResponseBody,EM_GETFIRSTVISIBLELINE,0,0);
-            int lastLine=(int)SendMessageW(gResponseBody,EM_EXLINEFROMCHAR,0,lastChar);
-            for(int line=firstLine;line<=lastLine;++line){
-                LRESULT start=SendMessageW(gResponseBody,EM_LINEINDEX,line,0);if(start<0)break;
-                POINTL origin{};SendMessageW(gResponseBody,EM_POSFROMCHAR,(WPARAM)&origin,start);
-                LONG y=std::clamp(origin.y,viewport.top,viewport.bottom-1);
-                POINTL left{viewport.left,y},right{viewport.right-1,y};
-                LRESULT begin=SendMessageW(gResponseBody,EM_CHARFROMPOS,0,(LPARAM)&left);
-                LRESULT end=SendMessageW(gResponseBody,EM_CHARFROMPOS,0,(LPARAM)&right);
-                if(begin<0||end<begin)continue;
-                size_t earliest=(size_t)begin>=gResponseFindQuery.size()?(size_t)begin-gResponseFindQuery.size()+1:0;
-                for(auto match=std::lower_bound(gResponseMatches.begin(),gResponseMatches.end(),earliest);match!=gResponseMatches.end()&&*match<=(size_t)end;++match)visible.push_back(*match);
-            }
-        }
-        if(gResponseFindPosition!=wstring::npos)visible.push_back(gResponseFindPosition);
-        std::sort(visible.begin(),visible.end());visible.erase(std::unique(visible.begin(),visible.end()),visible.end());
-    }
-    if(visible==gResponseHighlights&&gResponseHighlightLength==gResponseFindQuery.size()&&gResponseHighlightCurrent==gResponseFindPosition)return;
-    gApplyingResponseHighlights=true;
-    CHARRANGE selection{};POINT scroll{};
-    SendMessageW(gResponseBody,EM_EXGETSEL,0,(LPARAM)&selection);SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&scroll);
-    LRESULT modified=SendMessageW(gResponseBody,EM_GETMODIFY,0,0);
-    SendMessageW(gResponseBody,WM_SETREDRAW,FALSE,0);
-    CHARFORMAT2W format{};format.cbSize=sizeof(format);format.dwMask=CFM_BACKCOLOR;format.dwEffects=CFE_AUTOBACKCOLOR;
-    for(size_t position:gResponseHighlights){
-        SendMessageW(gResponseBody,EM_SETSEL,position,position+gResponseHighlightLength);
-        SendMessageW(gResponseBody,EM_SETCHARFORMAT,SCF_SELECTION,(LPARAM)&format);
-    }
-    format.dwEffects=0;
-    for(size_t position:visible){
-        format.crBackColor=position==gResponseFindPosition?RGB(147,197,253):RGB(219,234,254);
-        SendMessageW(gResponseBody,EM_SETSEL,position,position+gResponseFindQuery.size());
-        SendMessageW(gResponseBody,EM_SETCHARFORMAT,SCF_SELECTION,(LPARAM)&format);
-    }
-    SendMessageW(gResponseBody,EM_EXSETSEL,0,(LPARAM)&selection);SendMessageW(gResponseBody,EM_SETSCROLLPOS,0,(LPARAM)&scroll);
-    SendMessageW(gResponseBody,EM_SETMODIFY,modified,0);SendMessageW(gResponseBody,WM_SETREDRAW,TRUE,0);
-    gResponseHighlights=std::move(visible);gResponseHighlightLength=gResponseFindQuery.size();gResponseHighlightCurrent=gResponseFindPosition;
-    gApplyingResponseHighlights=false;
-    // Formatting with redraw disabled invalidates Rich Edit's cached pixels.
-    // Even inside WM_PAINT, repaint the full client: a scroll's
-    // original dirty strip no longer covers everything that needs refreshing.
-    InvalidateRect(gResponseBody,nullptr,TRUE);
+    if (gRichEditModule && gResponsePage == 0)
+        gResponseSearch.paint(gResponseBody, gResponseFindQuery.size(), gResponseFindPosition);
 }
 void selectResponseMatch() {
     // Rich Edit ignores EM_SCROLLCARET while its selection is hidden. Reveal it
@@ -2659,13 +2546,13 @@ void selectResponseMatch() {
     if(hideSelection)SendMessageW(gResponseBody,EM_HIDESELECTION,TRUE,0);
 }
 void refreshResponseFind(bool selectFirst) {
-    gResponseMatches.clear();wstring query=gResponseFindQuery;
-    for(auto& c:query)c=static_cast<wchar_t>(towlower(c));
-    if(!query.empty())for(size_t pos=gResponseSearchText.find(query);pos!=wstring::npos;pos=gResponseSearchText.find(query,pos+query.size()))gResponseMatches.push_back(pos);
-    bool valid=std::binary_search(gResponseMatches.begin(),gResponseMatches.end(),gResponseFindPosition);
-    if(selectFirst||!valid)gResponseFindPosition=gResponseMatches.empty()?wstring::npos:gResponseMatches.front();
-    if(gResponseFindVisible&&gResponsePage==0&&gResponseFindPosition!=wstring::npos&&(selectFirst||!valid)){
-        selectResponseMatch();
+    if (!gResponseFindVisible || gResponsePage != 0) return;
+    gResponseSearch.search(gResponseBody, gRichEditModule != nullptr, gResponseFindQuery);
+    const auto& matches = gResponseSearch.matches();
+    const bool valid = matches.indexOf(gResponseFindPosition) != wstring::npos;
+    if (selectFirst || !valid) {
+        gResponseFindPosition = matches.empty() ? wstring::npos : matches.front();
+        if (!matches.empty()) selectResponseMatch();
     }
     gResponseFindWrapped=false;KillTimer(gWindow,FIND_WRAP_TIMER);updateResponseFindStatus();paintResponseMatches();
 }
@@ -2688,18 +2575,20 @@ void showResponseFind(bool visible) {
         if(!switchedPage)refreshResponseFind(!seed.empty());SetFocus(gResponseFindEdit);SendMessageW(gResponseFindEdit,EM_SETSEL,0,-1);
         if(gRichEditModule)SendMessageW(gResponseBody,EM_HIDESELECTION,TRUE,0);
     }else{
+        gResponseSearch.search(gResponseBody, gRichEditModule != nullptr, {});
         gResponseFindWrapped=false;KillTimer(gWindow,FIND_WRAP_TIMER);updateResponseFindStatus();paintResponseMatches();
         SetFocus(gResponseBody);if(gRichEditModule)SendMessageW(gResponseBody,EM_HIDESELECTION,FALSE,0);
     }
     captureView();
 }
 void findInResponseBody(bool forward) {
-    if(!selectedTab()||gResponseMatches.empty())return;
-    auto current=std::lower_bound(gResponseMatches.begin(),gResponseMatches.end(),gResponseFindPosition);
-    size_t index=current==gResponseMatches.end()?0:(size_t)(current-gResponseMatches.begin());
-    gResponseFindWrapped=forward?index+1==gResponseMatches.size():index==0;
-    index=forward?(index+1)%gResponseMatches.size():(index+gResponseMatches.size()-1)%gResponseMatches.size();
-    gResponseFindPosition=gResponseMatches[index];updateResponseFindStatus();
+    const auto& matches = gResponseSearch.matches();
+    if(!selectedTab()||matches.empty())return;
+    size_t index = matches.indexOf(gResponseFindPosition);
+    if (index == wstring::npos) index = 0;
+    gResponseFindWrapped=forward?index+1==matches.size():index==0;
+    index=forward?(index+1)%matches.size():(index+matches.size()-1)%matches.size();
+    gResponseFindPosition=matches[index];updateResponseFindStatus();
     KillTimer(gWindow,FIND_WRAP_TIMER);if(gResponseFindWrapped)SetTimer(gWindow,FIND_WRAP_TIMER,1500,nullptr);
     selectResponseMatch();paintResponseMatches();captureView();
 }
@@ -2726,30 +2615,6 @@ LRESULT CALLBACK responseFindPanelProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     }
     return DefWindowProcW(h,message,w,l);
 }
-bool jsonValueSelection(const wstring& text,size_t hit,CHARRANGE& range) {
-    size_t first=text.find_first_not_of(L" \t\r\n");
-    if(first==wstring::npos||wstring(L"{[\"").find(text[first])==wstring::npos)return false;
-    // A JSON string cannot contain a literal line break.
-    size_t cursor=text.find_last_of(L"\r\n",hit);
-    cursor=cursor==wstring::npos?0:cursor+1;
-    while(cursor<=hit){
-        size_t open=text.find(L'"',cursor);
-        if(open==wstring::npos||open>hit)return false;
-        size_t close=open+1;
-        while(close<text.size()&&text[close]!=L'"'){
-            if(text[close]==L'\r'||text[close]==L'\n')return false;
-            close+=text[close]==L'\\'?2:1;
-        }
-        if(close>=text.size())return false;
-        if(hit<=close){
-            size_t next=text.find_first_not_of(L" \t\r\n",close+1);
-            if(next!=wstring::npos&&text[next]==L':')return false;
-            range={(LONG)(open+1),(LONG)close};return true;
-        }
-        cursor=close+1;
-    }
-    return false;
-}
 LRESULT CALLBACK responseBodyProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
     if(message==WM_PAINT)paintResponseMatches();
     if(gRichEditModule&&(message==WM_SETFOCUS||message==WM_KILLFOCUS))SendMessageW(h,EM_HIDESELECTION,message==WM_KILLFOCUS&&gResponseFindVisible,0);
@@ -2759,7 +2624,7 @@ LRESULT CALLBACK responseBodyProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR
         wstring value=responseText();
         auto tab=selectedTab();CHARRANGE range{};
         if(tab&&!tab->rawView&&hit>=0&&(size_t)hit<value.size()&&jsonValueSelection(value,(size_t)hit,range)
-            &&(tab->responsePretty!=tab->responseRaw||isValidJson(tab->responseRaw))){
+            &&(tab->responseBody.hasFormatting()||isValidJson(tab->responseBody.raw()))){
             SetFocus(h);SendMessageW(h,EM_SETSEL,range.cpMin,range.cpMax);captureView();return 0;
         }
         auto word=[](wchar_t c){return (c>=L'a'&&c<=L'z')||(c>=L'A'&&c<=L'Z')||(c>=L'0'&&c<=L'9')||c==L'_';};
@@ -2823,7 +2688,10 @@ void refreshEnvironmentButton() {
 }
 
 void openEnvironmentPage(bool adding) {
-    showEnvironmentPage(gInstance,gWindow,gData,adding,gServices.saveEnvironments);
+    if(!gEnvironmentsReady)return;
+    showEnvironmentPage(gInstance,gWindow,gData,adding,[](const EnvironmentSettings& next){
+        return gServices.saveEnvironments(gData,next);
+    });
     refreshEnvironmentButton();
     updateDirtyStatus();
 }
@@ -2933,6 +2801,7 @@ void showToolbarMenu(HWND anchor,std::vector<ToolbarMenuRow> rows,ToolbarAction 
         width=std::min(width,px(240));
     }
     if(anchor==gUrlHost)width=px(470);
+    if(anchor==gSaveMore)width=px(224);
     width=std::min<int>(width,work.right-work.left);
     height=std::min<int>(height,std::max(work.bottom-button.bottom,button.top-work.top));
     int x=std::clamp<int>(anchor==gUrlHost?button.left:button.right-width,work.left,work.right-width);
@@ -2953,6 +2822,7 @@ void showToolbarMenu(HWND anchor,std::vector<ToolbarMenuRow> rows,ToolbarAction 
 }
 
 void showEnvironmentMenu(bool fromAddress=false) {
+    if(!gEnvironmentsReady)return;
     constexpr UINT original=1,add=2,firstEnvironment=3;
     std::vector<ToolbarMenuRow> rows={{original,L"使用接口原地址",{},gData.activeEnvironment.empty()}};
     UINT id=firstEnvironment;
@@ -2965,8 +2835,8 @@ void showEnvironmentMenu(bool fromAddress=false) {
         EnvironmentSettings next=gData;
         next.activeEnvironment=row.command==original?string{}:toUtf8(row.label);
         if(next.activeEnvironment==gData.activeEnvironment)return;
-        if(!gServices.saveEnvironments(next)){
-            MessageBoxW(gWindow,L"环境切换保存失败，请检查目录权限后重试。",L"切换环境",MB_OK|MB_ICONWARNING);return;
+        if(!gServices.saveEnvironments(gData,next)){
+            MessageBoxW(gWindow,L"环境配置已变更或无法写入，请检查文件并重新打开工作区。",L"切换环境",MB_OK|MB_ICONWARNING);return;
         }
         gData.activeEnvironment=next.activeEnvironment;
         refreshEnvironmentButton();updateDirtyStatus();
@@ -3004,10 +2874,19 @@ void saveCurrentAsCase() {
     RequestContent::from(*tab->request).apply(*saved);
     saved->id=newId();saved->name=toUtf8(name);
     if(matched){
-        saved->responseSummary=toUtf8(tab->responseSummary);saved->responseRaw=tab->responseRaw;
-        saved->responsePretty=tab->responsePretty;saved->responseHeaders=tab->responseHeaders;
+        saved->responseSummary = toUtf8(tab->responseSummary);
+        saved->responseBody = tab->responseBody;
+        saved->responseHeaders = tab->responseHeaders;
     }
-    tab->request->cases.push_back(std::move(saved));rebuildTree();saveNow();
+    SaveSelection selection;
+    selection.cases.insert(saved->id);
+    tab->request->cases.push_back(std::move(saved));
+    if (!saveSelection(std::move(selection), false, TreeUpdate::Rebuild)) {
+        // Do not leave a second copy behind when the user retries Save Case.
+        tab->request->cases.pop_back();
+        rebuildTree();
+        updateDirtyStatus();
+    }
 }
 
 void selectJsonError(const string& source,size_t offset) {
@@ -3020,11 +2899,15 @@ void selectJsonError(const string& source,size_t offset) {
     SetFocus(gBody);SendMessageW(gBody,EM_SETSEL,start,start+length);SendMessageW(gBody,EM_SCROLLCARET,0,0);
 }
 
-wstring validateJsonBody(const string& body,JsonCheck check,size_t* offset=nullptr) {
+wstring validateJsonBody(const string& body,JsonCheck check,size_t* offset=nullptr,string* formatted=nullptr) {
+    if(check==JsonCheck::Compress) {
+        if(body.size()>JsonExpandedByteLimit)return L"JSON 内容超过 8 MB，无法压缩。";
+    } else if(body.size()>2*1024*1024) {
+        return check==JsonCheck::Format?L"JSON 内容超过 2 MB，无法格式化。":L"JSON 内容超过 2 MB，无法发送。";
+    }
     if(body.find_first_not_of(" \r\n\t")==string::npos)
-        return check==JsonCheck::Format?L"JSON 内容不能为空。":L"";
-    if(body.size()>2*1024*1024)
-        return check==JsonCheck::Format?L"JSON 内容超过 2 MB，无法格式化或压缩。":L"JSON 内容超过 2 MB，无法发送。";
+        return check==JsonCheck::Send?L"":L"JSON 内容不能为空。";
+    if(formatted)return formatJsonForEditor(body,check==JsonCheck::Compress,*formatted,offset);
     return jsonValidationMessage(body,true,offset);
 }
 
@@ -3042,6 +2925,7 @@ void recheckEditedJson(){
         if(tab==selectedTab()&&gBodyImeComposing){SetTimer(gWindow,JSON_RECHECK_TIMER,350,nullptr);continue;}
         tab->jsonRecheckPending=false;
         if(tab->jsonCheck==JsonCheck::None)continue;
+        if (tab == selectedTab()) syncBodyDraft(*tab);
         const auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
         wstring error=request.bodyType=="JSON"?validateJsonBody(request.body,tab->jsonCheck):L"";
         if(error.empty())tab->jsonCheck=JsonCheck::None;
@@ -3052,24 +2936,33 @@ void recheckEditedJson(){
 }
 
 void formatCurrentJson(bool compact) {
-    auto tab=selectedTab();if(!tab)return;string source=toUtf8(textOf(gBody));
+    auto tab=selectedTab();if(!tab)return;
+    tab->jsonRecheckPending = false;
+    syncBodyDraft(*tab,!gRichEditModule);
+    const auto& source=(tab->caseSnapshot?*tab->caseSnapshot:*tab->request).body;
+    const auto check=compact?JsonCheck::Compress:JsonCheck::Format;
+    string result;
     size_t offset=string::npos;
-    if(auto error=validateJsonBody(source,JsonCheck::Format,&offset);!error.empty()){
-        tab->jsonCheck=JsonCheck::Format;tab->validation=std::move(error);
+    if(auto error=validateJsonBody(source,check,&offset,&result);!error.empty()){
+        tab->jsonCheck=check;tab->validation=std::move(error);
         setValidationText(tab->validation);selectJsonError(source,offset);return;
     }
     tab->jsonCheck=JsonCheck::None;
-    wstring formatted=toWide(prettyJson(source,compact));
-    if(!compact){
-        wstring windowsText;windowsText.reserve(formatted.size()+formatted.size()/8);
-        for(size_t i=0;i<formatted.size();++i){if(formatted[i]==L'\n'&&(i==0||formatted[i-1]!=L'\r'))windowsText+=L'\r';windowsText+=formatted[i];}
-        formatted=std::move(windowsText);
-    }
+    const wstring formatted=toWide(result);
     const LRESULT limit=SendMessageW(gBody,EM_GETLIMITTEXT,0,0);
     if(formatted.size()>(size_t)limit)SendMessageW(gBody,EM_SETLIMITTEXT,formatted.size(),0);
     tab->validation.clear();setValidationText(L"");SendMessageW(gBody,EM_SETSEL,0,-1);SendMessageW(gBody,EM_REPLACESEL,TRUE,(LPARAM)formatted.c_str());
     if(formatted.size()>(size_t)limit)SendMessageW(gBody,EM_SETLIMITTEXT,(WPARAM)limit,0);
     SendMessageW(gBody,EM_SETSEL,0,0);updateBodyAppearance();SetFocus(gBody);saveEditor();scheduleSave();
+}
+void showPendingRequest(TabState& tab) {
+    tab.cancel=false;tab.sending=true;tab.started=std::chrono::steady_clock::now();
+    tab.summary=L"请求中";tab.oldResponse=!tab.responseSummary.empty();
+    tab.jsonCheck=JsonCheck::None;tab.validation.clear();
+    setValidationText(L"");setVisible(gSend,false);setVisible(gCancel,true);
+    EnableWindow(gCancel,TRUE);setText(gCancel,L"取消");
+    // Keep the previous response, selection and search highlights in place until new data arrives.
+    updateResponseSummary();
 }
 void sendCurrent() {
     auto tab=selectedTab();if(!tab||tab->sending||gClosingPrompt)return;
@@ -3090,12 +2983,13 @@ void sendCurrent() {
         setValidationText(error);SetFocus(invalidControl);selectJsonError(request.body,offset);return;
     }
     if(tab->worker.joinable())tab->worker.join();
-    tab->cancel=false;tab->sending=true;tab->workerFinished=false;tab->started=std::chrono::steady_clock::now();tab->summary=L"请求中";
-    tab->jsonCheck=JsonCheck::None;tab->validation.clear();tab->oldResponse=!tab->responseSummary.empty();
-    setValidationText(L"");setVisible(gSend,false);setVisible(gCancel,true);EnableWindow(gCancel,TRUE);setText(gCancel,L"取消");showResponsePage();
+    tab->workerFinished=false;
+    showPendingRequest(*tab);
     SetTimer(gWindow,REQUEST_TIMER,100,nullptr);
     auto keep=tab;tab->worker=std::thread([keep,request=std::move(request)]() mutable {
-        auto completion=new HttpCompletion();completion->tab=keep;completion->result=executeHttp(request,keep->cancel,&keep->activeRequest);
+        auto completion=new HttpCompletion();completion->tab=keep;
+        completion->result = executeHttp(request, keep->cancel, &keep->activeRequest, ResponseMode::Compact,
+                                         HttpTimeouts::fromEnvironment());
         completion->request=std::move(request);
         if(!PostMessageW(gWindow,WM_HTTP_DONE,(WPARAM)completion,0))delete completion;
         keep->workerFinished=true;
@@ -3110,7 +3004,7 @@ void cancelCurrent() {
 void moveFocus(HWND from,bool backwards) {
     std::vector<HWND> order={gSearch,gClearSearch,gAddFolder,gTree,gRequestTabs,gTabOverflow,gEnvironment,gEnvironmentMenu,gMethod,gUrlHost,gUrl,gSend,gCancel,gSave,gSaveMore,
         gEditorTabs,gBodyType,gFormat,gCompress,gKvList,gBody,gResponseTabs,gResponseMode,gResponseFind,
-        gResponseFindEdit,gResponseFindPrev,gResponseFindNext,gResponseFindClose,gResponseBody,gResponseHeaders};
+        gResponseFindEdit,gResponseFindPrev,gResponseFindNext,gResponseFindClose,gResponseBody,gResponseHeaders,gEmptyNewRequest};
     order.erase(std::remove_if(order.begin(),order.end(),[](HWND control){return !control||!IsWindowVisible(control)||!IsWindowEnabled(control);}),order.end());
     if(order.empty())return;auto current=std::find(order.begin(),order.end(),from);
     int index=current==order.end()?(backwards?0:-1):(int)std::distance(order.begin(),current);
@@ -3127,14 +3021,20 @@ HWND child(const wchar_t* cls,const wchar_t* label,DWORD style,int id,DWORD ex=0
     HWND h=CreateWindowExW(ex,cls,label,WS_CHILD|WS_VISIBLE|(focusable?WS_TABSTOP:0)|style,0,0,10,10,gWindow,(HMENU)(INT_PTR)id,gInstance,nullptr);applyFont(h);return h;
 }
 LRESULT CALLBACK searchProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
-    if(message==WM_IME_STARTCOMPOSITION)gSearchComposing=true;
-    if(message==WM_IME_ENDCOMPOSITION||message==WM_KILLFOCUS)gSearchComposing=false;
+    if (message == WM_IME_STARTCOMPOSITION) {
+        gSearchComposing = true;
+        KillTimer(gWindow, SIDEBAR_SEARCH_TIMER);
+    }
+    if (gSearchComposing && (message == WM_IME_ENDCOMPOSITION || message == WM_KILLFOCUS)) {
+        gSearchComposing = false;
+        scheduleSidebarSearch();
+    }
     if(!gSearchComposing&&message==WM_CHAR&&(w==VK_RETURN||w==VK_ESCAPE))return 0;
     if(!gSearchComposing&&message==WM_KEYDOWN&&(w==VK_UP||w==VK_DOWN||w==VK_RETURN||w==VK_ESCAPE)){
         auto query=trimWide(textOf(h));
         if(!query.empty()){
             if(w==VK_ESCAPE){SendMessageW(gWindow,WM_COMMAND,IDC_CLEAR_SEARCH,0);return 0;}
-            if(gRenderedSearch!=query)rebuildTree();
+            if (gRenderedSearch != query || gSidebar.hasEdits()) refreshSidebar();
             auto item=TreeView_GetSelection(gTree);
             bool backward=w==VK_UP;
             if(!item)item=TreeView_GetRoot(gTree);
@@ -3186,6 +3086,7 @@ void selectRequestMethod(const wchar_t* method) {
     auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
     string chosen=toUtf8(method);if(request.method==chosen)return;
     request.method=chosen;selectComboText(gMethod,method);
+    if (!gRenderedSearch.empty() && !tab->requestCase) gSidebar.markEdited(&request);
     refreshRequestTabs();scheduleSave();InvalidateRect(gMethod,nullptr,TRUE);
 }
 LRESULT CALLBACK requestToolbarButtonProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR) {
@@ -3259,7 +3160,7 @@ void createControls() {
     gEnvironmentMenu=child(L"BUTTON",L"管理环境",BS_OWNERDRAW,IDC_ENVIRONMENT_MENU);
     gSave=child(L"BUTTON",L"保存",BS_OWNERDRAW,IDC_SAVE);gSaveMore=child(L"BUTTON",L"更多保存选项",BS_OWNERDRAW,IDC_SAVE_MORE);
     gSaveTooltip=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_ALWAYSTIP|TTS_NOPREFIX,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,gWindow,nullptr,gInstance,nullptr);
-    TOOLINFOW saveTool{sizeof(saveTool)};saveTool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;saveTool.hwnd=gWindow;saveTool.uId=(UINT_PTR)gSave;saveTool.lpszText=(LPWSTR)L"保存全部接口、用例及目录修改 (Ctrl+S)";SendMessageW(gSaveTooltip,TTM_ADDTOOLW,0,(LPARAM)&saveTool);
+    TOOLINFOW saveTool{sizeof(saveTool)};saveTool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;saveTool.hwnd=gWindow;saveTool.uId=(UINT_PTR)gSave;saveTool.lpszText=(LPWSTR)L"保存当前接口或用例及目录结构变更 (Ctrl+S)";SendMessageW(gSaveTooltip,TTM_ADDTOOLW,0,(LPARAM)&saveTool);
     gSend=child(L"BUTTON",L"发送",BS_OWNERDRAW,IDC_SEND);gCancel=child(L"BUTTON",L"取消",BS_OWNERDRAW,IDC_CANCEL);
     for(HWND button:{gUrlHost,gEnvironment,gEnvironmentMenu,gSave,gSaveMore,gSend,gCancel})SetWindowSubclass(button,requestToolbarButtonProc,13,0);
     gEditorTabs=child(WC_TABCONTROLW,L"",TCS_TABS|TCS_SINGLELINE|TCS_FIXEDWIDTH,IDC_EDITOR_TABS);SendMessageW(gEditorTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(30)));for(auto label:{L"Params",L"Headers",L"Body"}){TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(LPWSTR)label;TabCtrl_InsertItem(gEditorTabs,TabCtrl_GetItemCount(gEditorTabs),&item);}
@@ -3445,6 +3346,61 @@ void layout(int width,int height,int previousPanelHeight) {
     }
 }
 
+void loadWorkspace() {
+    // Called only on startup or from the protected empty state. There are no
+    // live tabs, pending edits or workers to invalidate when retrying a read.
+    gWorkspaceLoad=gServices.loadData(gData);
+    const bool ready=workspaceReady();
+    gEnvironmentsReady=ready&&gServices.loadEnvironments(gData);
+    EnableWindow(gEnvironment,gEnvironmentsReady);EnableWindow(gEnvironmentMenu,gEnvironmentsReady);
+    EnableWindow(gAddFolder,ready);EnableWindow(gTree,ready);EnableWindow(gSearch,ready);
+    setText(gEmptyTitle,ready?L"还没有打开接口":L"工作区未载入");
+    setText(gEmptyNewRequest,ready?L"新建接口":L"重新读取");
+    if(!ready){
+        if(gWorkspaceLoad==WorkspaceLoad::DatabaseMissing){
+            setText(gEmptyHelp,L"找不到工作区数据库，已保留备份。请检查文件位置或从备份恢复。");
+            setText(gEmptyNewRequest,L"重试或恢复");
+        }else if(gWorkspaceLoad==WorkspaceLoad::Unsupported){
+            setText(gEmptyHelp,L"此版本不支持当前数据库格式，请使用兼容版本打开。原文件未修改。");
+        }else if(gWorkspaceLoad==WorkspaceLoad::Corrupt){
+            setText(gEmptyHelp,L"工作区文件损坏，已保留原件和副本。可重试读取或从备份恢复。");
+            setText(gEmptyNewRequest,L"重试或恢复");
+        }else if(gWorkspaceLoad==WorkspaceLoad::CorruptUnbacked){
+            setText(gEmptyHelp,L"文件损坏且无法创建副本。原文件未修改，请检查磁盘和目录权限。");
+        }else setText(gEmptyHelp,L"原文件未修改。请检查文件占用和读取权限后重试。");
+    }else{
+        setText(gEmptyHelp,L"从左侧选择接口，或创建一个新接口开始。");
+        if(!gEnvironmentsReady)
+            MessageBoxW(gWindow,L"环境配置读取或迁移失败，请检查配置文件及目录权限。",L"环境管理",MB_OK|MB_ICONWARNING);
+        refreshEnvironmentButton();normalizeWorkspaceUrlQueries(gData);
+    }
+    gSavedContent=WorkspaceContent::from(gData);
+    rebuildTree();
+    for(auto& folder:gData.folders)if(auto request=firstRequestIn(*folder)){openRequest(request);break;}
+    refreshRequestTabs();loadEditor();
+}
+
+void retryWorkspace() {
+    if(gWorkspaceLoad==WorkspaceLoad::Corrupt||gWorkspaceLoad==WorkspaceLoad::DatabaseMissing){
+        TASKDIALOG_BUTTON buttons[]={{IDRETRY,L"重新读取"},{IDYES,L"从备份恢复"},{IDCANCEL,L"取消"}};
+        TASKDIALOGCONFIG config{};config.cbSize=sizeof(config);config.hwndParent=gWindow;
+        config.pszWindowTitle=L"恢复工作区";config.pszMainInstruction=L"如何打开工作区？";
+        config.pszContent=gWorkspaceLoad==WorkspaceLoad::DatabaseMissing
+            ? L"重新读取会检查数据库是否已找回。恢复会使用最近一份可用备份，备份之后的修改可能无法找回。"
+            : L"重新读取会检查原文件是否已修复。恢复会用最近一份可用备份替换损坏文件，保留原文件的副本。";
+        config.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_POSITION_RELATIVE_TO_WINDOW;
+        config.cButtons=3;config.pButtons=buttons;config.nDefaultButton=IDRETRY;
+        int choice=IDCANCEL;
+        if(FAILED(gServices.showTaskDialog(&config,&choice,nullptr,nullptr))||choice==IDCANCEL)return;
+        if(choice==IDYES&&!gServices.restoreBackup()){
+            setText(gEmptyHelp,L"没有可用备份，或文件已变化。未覆盖原文件，请重新读取。");
+            return;
+        }
+    }
+    loadWorkspace();
+    RECT client{};GetClientRect(gWindow,&client);layout(client.right,client.bottom);
+}
+
 LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     switch(message) {
     case WM_CREATE: {
@@ -3455,12 +3411,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         TreeView_SetBkColor(gTree,COLOR_SIDEBAR);TreeView_SetTextColor(gTree,COLOR_PRIMARY);TreeView_SetLineColor(gTree,COLOR_BORDER);TreeView_SetItemHeight(gTree,px(30));
         ListView_SetBkColor(gKvList,RGB(255,255,255));ListView_SetTextColor(gKvList,COLOR_PRIMARY);ListView_SetTextBkColor(gKvList,CLR_NONE);
         ListView_SetBkColor(gResponseHeaders,RGB(255,255,255));ListView_SetTextColor(gResponseHeaders,COLOR_PRIMARY);ListView_SetTextBkColor(gResponseHeaders,CLR_NONE);
-        wstring loadSource;gServices.loadData(gData,loadSource);
-        if(!gServices.loadEnvironments(gData))MessageBoxW(h,L"环境配置读取或迁移失败，请检查配置文件及目录权限。",L"环境管理",MB_OK|MB_ICONWARNING);
-        if(gData.folders.empty()){auto folder=std::make_unique<ApiFolder>();folder->id=newId();folder->name="默认目录";gData.folders.push_back(std::move(folder));}
-        refreshEnvironmentButton();normalizeWorkspaceUrlQueries(gData);
-        gSavedContent=WorkspaceContent::from(gData);
-        rebuildTree();if(!gData.folders.empty()){for(auto& folder:gData.folders)if(auto request=firstRequestIn(*folder)){openRequest(request);break;}}refreshRequestTabs();loadEditor();return 0;
+        loadWorkspace();return 0;
     }
     case WM_SIZE:if(w!=SIZE_MINIMIZED&&LOWORD(l)>0&&HIWORD(l)>0)layout(LOWORD(l),HIWORD(l));return 0;
     case WM_GETMINMAXINFO:{auto info=(MINMAXINFO*)l;info->ptMinTrackSize.x=px(980);info->ptMinTrackSize.y=px(640);return 0;}
@@ -3486,7 +3437,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         }
         if((HWND)l==gResponseFindEdit||(HWND)l==gSearch||(HWND)l==gBody){SetTextColor((HDC)w,COLOR_PRIMARY);SetBkColor((HDC)w,RGB(255,255,255));return (LRESULT)gWhiteBrush;}break;
     case WM_CTLCOLORSTATIC:{HDC dc=(HDC)w;SetBkMode(dc,TRANSPARENT);if((HWND)l==gSidebarDivider){SetBkColor(dc,COLOR_BORDER);return (LRESULT)gBorderBrush;}if((HWND)l==gValidation)SetTextColor(dc,RGB(220,38,38));
-        else if((HWND)l==gFindStatus)SetTextColor(dc,!gResponseFindQuery.empty()&&gResponseMatches.empty()?RGB(185,28,28):(gResponseFindWrapped?COLOR_ACCENT:COLOR_SECONDARY));
+        else if((HWND)l==gFindStatus)SetTextColor(dc,!gResponseFindQuery.empty()&&gResponseSearch.matches().empty()?RGB(185,28,28):(gResponseFindWrapped?COLOR_ACCENT:COLOR_SECONDARY));
         else if((HWND)l==gBodyNone||(HWND)l==gEmptyHelp)SetTextColor(dc,COLOR_SECONDARY);
         else SetTextColor(dc,COLOR_PRIMARY);return (LRESULT)gWhiteBrush;}
     case WM_MEASUREITEM:{
@@ -3503,7 +3454,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             gResponseFindQuery=textOf(gResponseFindEdit);refreshResponseFind(true);
             captureView();return 0;
         }
-        if(id==IDC_SEARCH&&notification==EN_CHANGE){PostMessageW(h,WM_SEARCH_REFRESH,0,0);return 0;}
+        if(id==IDC_SEARCH&&notification==EN_CHANGE){scheduleSidebarSearch();return 0;}
         if(id==IDC_URL&&notification==EN_CHANGE&&!gLoadingEditor){
             if(auto tab=selectedTab()){
                 auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
@@ -3518,10 +3469,16 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
                     acceptEditedUrl(input,request);
                     if(pastedAbsolute)showEffectiveRequestUrl(request);
                 }else acceptEditedUrl(input,request);
-                saveEditor();scheduleSave();
+                // Only the URL and query table changed. Leave the body editor alone.
+                scheduleSave();
             }
         }
-        if(id==IDC_BODY&&notification==EN_CHANGE&&!gLoadingEditor&&!gStylingBody){saveEditor();scheduleJsonRecheck();scheduleSave();if(!gBodyImeComposing)SetTimer(gWindow,BODY_STYLE_TIMER,160,nullptr);}
+        if(id==IDC_BODY&&notification==EN_CHANGE&&!gLoadingEditor&&!gStylingBody){
+            if (auto tab = selectedTab()) tab->bodyPending=true;
+            scheduleJsonRecheck();
+            scheduleSave();
+            if(!gBodyImeComposing)SetTimer(gWindow,BODY_STYLE_TIMER,160,nullptr);
+        }
         switch(id) {
         case IDC_RESPONSE_MODE:{
             auto tab=selectedTab();if(!tab)break;HMENU menu=CreatePopupMenu();
@@ -3534,7 +3491,9 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         case IDC_RESPONSE_FIND_NEXT:if(notification==BN_CLICKED)findInResponseBody(true);break;
         case IDC_RESPONSE_FIND_CLOSE:if(notification==BN_CLICKED)showResponseFind(false);break;
         case IDC_ADD_FOLDER:if(notification==BN_CLICKED)showCreateMenu();break;
-        case IDC_EMPTY_NEW_REQUEST:if(notification==BN_CLICKED)addRequest(gSelectedFolder);break;
+        case IDC_EMPTY_NEW_REQUEST:
+            if(notification==BN_CLICKED){if(workspaceReady())addRequest(gSelectedFolder);else retryWorkspace();}
+            break;
         case IDC_URL_HOST:if(notification==BN_CLICKED)showEnvironmentMenu(true);break;
         case IDC_ENVIRONMENT:if(notification==BN_CLICKED)showEnvironmentMenu();break;
         case IDC_ENVIRONMENT_MENU:if(notification==BN_CLICKED)openEnvironmentPage(false);break;
@@ -3544,16 +3503,20 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         case IDC_BODY_TYPE:if(notification==CBN_SELCHANGE&&!gLoadingEditor){saveEditor(false);auto tab=selectedTab();if(tab){auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;int selected=(int)SendMessageW(gBodyType,CB_GETCURSEL,0,0);const char* types[]={"None","JSON","Form URL Encoded","Multipart Form Data","Raw"};if(selected>=0&&selected<5)request.bodyType=types[selected];}scheduleJsonRecheck();updateBodyAppearance();showEditorPage();scheduleSave();}break;
         case IDC_FORMAT:if(notification==BN_CLICKED)formatCurrentJson(false);break;
         case IDC_COMPRESS:if(notification==BN_CLICKED)formatCurrentJson(true);break;
-        case IDC_CLEAR_SEARCH:setText(gSearch,L"");rebuildTree();SetFocus(gSearch);break;
+        case IDC_CLEAR_SEARCH:setText(gSearch,L"");refreshSidebar();SetFocus(gSearch);break;
         case IDC_TAB_OVERFLOW:if(notification==BN_CLICKED)showTabOverflow();break;
         case IDC_SAVE_MORE:{
             if(notification!=BN_CLICKED)break;
             auto tab=selectedTab();
-            std::vector<ToolbarMenuRow> rows{{IDM_SAVE_CASE,L"保存用例",{},false,tab&&!tab->requestCase}};
-            showToolbarMenu(gSaveMore,std::move(rows),[](const ToolbarMenuRow&){saveCurrentAsCase();});
+            std::vector<ToolbarMenuRow> rows{{IDM_SAVE_CASE,L"另存为用例",{},false,tab&&!tab->requestCase},
+                                             {IDM_SAVE_ALL,L"保存全部  Ctrl+Shift+S",{}}};
+            showToolbarMenu(gSaveMore,std::move(rows),[](const ToolbarMenuRow& row){
+                SendMessageW(gWindow, WM_COMMAND, row.command, 0);
+            });
             break;
         }
         case IDM_SAVE_CASE:saveCurrentAsCase();break;
+        case IDM_SAVE_ALL:saveAll();break;
         case IDM_FOLDER_ADD_REQUEST:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)addRequest((ApiFolder*)gTreeSelection->value);break;
         case IDM_FOLDER_ADD_CHILD:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)addFolder((ApiFolder*)gTreeSelection->value);break;
         case IDM_CANCEL_IMPORT:
@@ -3567,9 +3530,23 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         case IDM_FOLDER_RENAME:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)renameFolder((ApiFolder*)gTreeSelection->value);break;
         case IDM_REQUEST_RENAME:renameSelection();break;
         case IDM_FOLDER_DELETE:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)deleteFolder((ApiFolder*)gTreeSelection->value);break;
-        case IDM_REQUEST_OPEN:if(gTreeSelection->kind==NodeRef::Kind::Request)openRequest((ApiRequest*)gTreeSelection->value);else if(gTreeSelection->kind==NodeRef::Kind::Case)openRequest(gTreeSelection->ownerRequest,(ApiRequestCase*)gTreeSelection->value);break;
-        case IDM_REQUEST_DUPLICATE:duplicateRequest((ApiRequest*)gTreeSelection->value);break;case IDM_REQUEST_MOVE:moveRequest((ApiRequest*)gTreeSelection->value);break;case IDM_REQUEST_DELETE:deleteRequest((ApiRequest*)gTreeSelection->value);break;
-        case IDM_CASE_DELETE:deleteCase(gTreeSelection->ownerRequest,(ApiRequestCase*)gTreeSelection->value);break;
+        case IDM_REQUEST_OPEN:
+            if (gTreeSelection && gTreeSelection->kind == NodeRef::Kind::Request) openRequest(gTreeSelection->ownerRequest);
+            else if (gTreeSelection && gTreeSelection->kind == NodeRef::Kind::Case)
+                openRequest(gTreeSelection->ownerRequest, static_cast<ApiRequestCase*>(gTreeSelection->value));
+            break;
+        case IDM_REQUEST_DUPLICATE:
+        case IDM_REQUEST_MOVE:
+        case IDM_REQUEST_DELETE:
+            if (!gTreeSelection || gTreeSelection->kind != NodeRef::Kind::Request) break;
+            if (id == IDM_REQUEST_DUPLICATE) duplicateRequest(gTreeSelection->ownerRequest);
+            else if (id == IDM_REQUEST_MOVE) moveRequest(gTreeSelection->ownerRequest);
+            else deleteRequest(gTreeSelection->ownerRequest);
+            break;
+        case IDM_CASE_DELETE:
+            if (gTreeSelection && gTreeSelection->kind == NodeRef::Kind::Case)
+                deleteCase(gTreeSelection->ownerRequest, static_cast<ApiRequestCase*>(gTreeSelection->value));
+            break;
         }return 0;
     }
 
@@ -3642,17 +3619,29 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         break;
     }
     case WM_KEYDOWN:
-        if(GetKeyState(VK_CONTROL)<0&&w==VK_RETURN){sendCurrent();return 0;}if(GetKeyState(VK_CONTROL)<0&&w=='S'){saveNow(true);return 0;}
+        if(GetKeyState(VK_CONTROL)<0&&w==VK_RETURN){sendCurrent();return 0;}if(GetKeyState(VK_CONTROL)<0&&w=='S'){saveShortcut();return 0;}
         if(GetKeyState(VK_CONTROL)<0&&w=='D'){duplicateSelectedTab();return 0;}
         if(w==VK_F2&&GetFocus()==gTree){renameSelection();return 0;}if(w==VK_DELETE&&GetFocus()==gTree&&gTreeSelection){if(gTreeSelection->kind==NodeRef::Kind::Request)deleteRequest((ApiRequest*)gTreeSelection->value);else if(gTreeSelection->kind==NodeRef::Kind::Folder)deleteFolder((ApiFolder*)gTreeSelection->value);else deleteCase(gTreeSelection->ownerRequest,(ApiRequestCase*)gTreeSelection->value);return 0;}break;
-    case WM_SEARCH_REFRESH:rebuildTree();return 0;
+    case WM_SEARCH_CLEARED:
+        if (!gSearchComposing && !gRenderedSearch.empty() && !GetWindowTextLengthW(gSearch)) refreshSidebar();
+        return 0;
     case WM_UPDATE_TAB_OVERFLOW:updateTabOverflow();return 0;
     case WM_TIMER:
+        if (w == SIDEBAR_SEARCH_TIMER) {
+            KillTimer(h, SIDEBAR_SEARCH_TIMER);
+            if (!gSearchComposing && (gSidebar.hasEdits() || gRenderedSearch != trimWide(textOf(gSearch))))
+                refreshSidebar();
+            return 0;
+        }
         if(w==JSON_RECHECK_TIMER){recheckEditedJson();return 0;}
         if(w==BODY_STYLE_TIMER){updateBodyAppearance();return 0;}
         if(w==FIND_WRAP_TIMER){KillTimer(h,FIND_WRAP_TIMER);gResponseFindWrapped=false;updateResponseFindStatus();return 0;}
         if(w==SAVE_FEEDBACK_TIMER){KillTimer(h,SAVE_FEEDBACK_TIMER);if(!gSaveFailed&&textOf(gSave)==L"已保存"){setText(gSave,L"保存");InvalidateRect(gSave,nullptr,FALSE);}return 0;}
-        if(w==DIRTY_TIMER){KillTimer(h,DIRTY_TIMER);updateDirtyStatus();return 0;}
+        if(w==DIRTY_TIMER){
+            KillTimer(h,DIRTY_TIMER);
+            if (auto tab = selectedTab(); tab && !gBodyImeComposing) syncBodyDraft(*tab);
+            updateDirtyStatus();return 0;
+        }
         if(w==REQUEST_TIMER){
             reapRetiredTabs();
             bool sending=!gRetiredTabs.empty();for(const auto& tab:gTabs)if(tab->sending){
@@ -3675,7 +3664,8 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         if(selectedTab()==tab)captureView();
         tab->jsonCheck=JsonCheck::None;tab->validation.clear();tab->sending=false;InvalidateRect(gRequestTabs,nullptr,FALSE);
         if(result.transportSuccess){
-            tab->responseRaw=std::move(result.rawBody);tab->responsePretty=std::move(result.prettyBody);tab->responseHeaders=std::move(result.headers);
+            tab->responseBody = ResponseBody(std::move(result.rawBody), std::move(result.prettyBody));
+            tab->responseHeaders = std::move(result.headers);
             tab->statusCode=result.statusCode;tab->summary=std::to_wstring(result.statusCode)+L" "+result.statusText+L"    "+std::to_wstring(result.durationMs)+L" ms";
             if(result.truncated)tab->summary+=L" · 响应已截断";
             tab->responseRequest=std::make_unique<RequestSnapshot>(std::move(completion->request));
@@ -3686,8 +3676,12 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             tab->validation=result.cancelled?L"":result.errorMessage;tab->oldResponse=!tab->responseSummary.empty();
         }
         if(selectedTab()==tab){
-            gResponseFindPosition=tab->findPosition;setText(gFindStatus,tab->findStatus);setValidationText(tab->validation);
-            setVisible(gSend,true);setVisible(gCancel,false);showResponsePage();
+            setValidationText(tab->validation);
+            setVisible(gSend,true);setVisible(gCancel,false);
+            if(result.transportSuccess){
+                gResponseFindPosition=tab->findPosition;setText(gFindStatus,tab->findStatus);
+                showResponsePage();
+            }else updateResponseSummary();
         }
         updateDirtyStatus();return 0;
     }
@@ -3696,14 +3690,19 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         std::unique_ptr<ImportDownload> download((ImportDownload*)w);gImporting=false;
         if(gImportWorker.joinable())gImportWorker.join();
         gImportFolderId.clear();InvalidateRect(gTree,nullptr,FALSE);
-        if(gImportCancel||download->result.cancelled)return 0;
-        if(!download->result.transportSuccess){MessageBoxW(gWindow,download->result.errorMessage.c_str(),L"导入 OpenAPI/Swagger 失败",MB_OK|MB_ICONWARNING);return 0;}
-        if(download->result.statusCode<200||download->result.statusCode>=300){wstring downloadError=L"下载 Swagger/OpenAPI 文档失败：HTTP "+std::to_wstring(download->result.statusCode)+L" "+download->result.statusText;MessageBoxW(gWindow,downloadError.c_str(),L"导入 OpenAPI/Swagger 失败",MB_OK|MB_ICONWARNING);return 0;}
-        if(download->result.truncated){wstring sizeError=L"Swagger/OpenAPI 文档超过 5 MB，已取消导入。";MessageBoxW(gWindow,sizeError.c_str(),L"导入 OpenAPI/Swagger 失败",MB_OK|MB_ICONWARNING);return 0;}
-        ApiFolder* target=findFolderById(download->targetId);if(!target){MessageBoxW(gWindow,L"目标目录已被删除，无法应用导入结果。",L"导入 OpenAPI/Swagger 失败",MB_OK|MB_ICONWARNING);return 0;}
-        const string& importSourceUrl=download->result.finalUrl.empty()?download->sourceUrl:download->result.finalUrl;
-        auto previewTarget=cloneFolderForImport(*target);OpenApiImportSummary preview;wstring previewError;
-        if(!importOpenApiJson(*previewTarget,download->result.rawBody,false,preview,previewError,importSourceUrl)){MessageBoxW(gWindow,previewError.c_str(),L"导入 OpenAPI/Swagger 失败",MB_OK|MB_ICONWARNING);return 0;}
+        if (gImportCancel || download->cancelled) return 0;
+        if (!download->error.empty()) {
+            MessageBoxW(gWindow, download->error.c_str(), L"导入 OpenAPI/Swagger 失败", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
+        ApiFolder* target = findFolderById(download->targetId);
+        if (!target) {
+            MessageBoxW(gWindow, L"目标目录已被删除，无法应用导入结果。", L"导入 OpenAPI/Swagger 失败", MB_OK | MB_ICONWARNING);
+            return 0;
+        }
+        commitCellEditor();
+        saveEditor();
+        const auto preview = previewOpenApiImport(*target, download->plan);
         if(preview.added+preview.overwritten+preview.skipped==0){MessageBoxW(gWindow,L"未找到可导入的接口。",L"导入 OpenAPI/Swagger",MB_OK|MB_ICONINFORMATION);return 0;}
         bool overwrite=false;
         if(preview.skipped>0){
@@ -3717,10 +3716,14 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             if(FAILED(gServices.showTaskDialog(&config,&choice,nullptr,nullptr))||choice==IDCANCEL)return 0;
             overwrite=choice==IDYES;
         }
-        OpenApiImportSummary summary;wstring error;
-        if(!importOpenApiJson(*target,download->result.rawBody,overwrite,summary,error,importSourceUrl)){MessageBoxW(gWindow,error.c_str(),L"导入 OpenAPI/Swagger 失败",MB_OK|MB_ICONWARNING);return 0;}
-        rebuildTree();refreshRequestTabs();loadEditor();setSaveStatus(L"未保存");
-        if(!saveNow()){MessageBoxW(gWindow,L"导入数据已应用，但无法写入本地数据文件。请检查文件权限后点击“保存”重试。",L"导入 OpenAPI/Swagger 保存失败",MB_OK|MB_ICONWARNING);return 0;}
+        SaveSelection imported;
+        const auto summary = applyOpenApiImport(*target, download->plan, overwrite, &imported.requests);
+        if (!imported.requests.empty()) {
+            refreshRequestTabs();
+            const auto current = selectedTab();
+            if (current && !current->requestCase && imported.requests.count(current->request->id)) loadEditor();
+            if (!saveSelection(std::move(imported), false, TreeUpdate::Rebuild)) return 0;
+        }
         wstring result=L"导入完成。\r\n新增："+std::to_wstring(summary.added)+L"\r\n覆盖："+std::to_wstring(summary.overwritten)+L"\r\n跳过冲突："+std::to_wstring(summary.skipped)+L"\r\n无法导入："+std::to_wstring(summary.skippedOperations);
         MessageBoxW(gWindow,result.c_str(),L"导入 OpenAPI/Swagger",MB_OK|MB_ICONINFORMATION);return 0;
     }
@@ -3729,8 +3732,11 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         if(workspaceDirty()||gSaveFailed){
             int choice=askSaveChanges(L"退出前处理未保存修改",L"接口、用例或目录有未保存修改。请选择保存全部、放弃修改或返回编辑。",true);
             if(choice==IDCANCEL)return 0;
-            if(choice==IDYES&&!saveNow(true))return 0;
-        }else if(!saveNow())return 0;
+            if(choice==IDYES&&!saveAll())return 0;
+        }else if(workspaceReady()&&gServices.saveLayout){
+            syncVisibleFolderExpansionState();
+            gServices.saveLayout(gData);
+        }
         gImportCancel=true;{HINTERNET handle=gImportRequest.exchange(nullptr);if(handle)WinHttpCloseHandle(handle);}if(gImportWorker.joinable())gImportWorker.join();
         for(auto& tab:gTabs)tab->cancelNow();for(auto& tab:gRetiredTabs)tab->cancelNow();
         for(auto& tab:gTabs)if(tab->worker.joinable())tab->worker.join();
@@ -3769,7 +3775,7 @@ int runMainWindow(HINSTANCE instance,int showCommand,const MainWindowServices& s
             }
         }
         if(mainActive&&message.message==WM_KEYDOWN&&GetKeyState(VK_CONTROL)<0&&message.wParam==VK_RETURN){sendCurrent();continue;}
-        if(mainActive&&message.message==WM_KEYDOWN&&GetKeyState(VK_CONTROL)<0&&message.wParam=='S'){saveNow(true);continue;}
+        if(mainActive&&message.message==WM_KEYDOWN&&GetKeyState(VK_CONTROL)<0&&message.wParam=='S'){saveShortcut();continue;}
         if(mainActive&&message.message==WM_KEYDOWN&&GetKeyState(VK_CONTROL)<0&&message.wParam=='D'){duplicateSelectedTab();continue;}
         if(mainActive&&message.message==WM_KEYDOWN&&message.wParam==VK_F2&&GetFocus()==gTree){renameSelection();continue;}
         if(mainActive&&message.message==WM_KEYDOWN&&message.wParam==VK_DELETE&&GetFocus()==gTree&&gTreeSelection){
