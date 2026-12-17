@@ -93,13 +93,18 @@ void writeCase(std::ostream& out, const ApiRequestCase& c, bool includeBody = tr
     out << ",\"BodyContent\":"; escape(out, c.body);
     out << ",\"FormFields\":"; writeEntries(out, c.formFields);
     out << ",\"ResponseSummary\":"; escape(out, c.responseSummary);
+    auto response = c.responseBody;
     if (includeBody) {
-        out << ",\"ResponseRawBody\":"; escape(out, c.responseBody.raw());
+        if (!response.load()) {
+            out.setstate(std::ios::failbit);
+            return;
+        }
+        out << ",\"ResponseRawBody\":"; escape(out, response.raw());
     }
     // Missing or empty formatting falls back to raw. Preserve distinct legacy
     // formatting verbatim, including truncation notices and line endings.
-    if (includeBody && c.responseBody.hasFormatting()) {
-        out << ",\"ResponsePrettyBody\":"; escape(out, c.responseBody.formatted());
+    if (includeBody && response.hasFormatting()) {
+        out << ",\"ResponsePrettyBody\":"; escape(out, response.formatted());
     }
     out << ",\"ResponseHeaders\":"; writeEntries(out, c.responseHeaders);
     out << '}';

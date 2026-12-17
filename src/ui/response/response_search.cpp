@@ -5,6 +5,7 @@
 using std::wstring;
 
 void ResponseSearch::reset() {
+    query_.clear();
     index_ = {};
     highlights_.clear();
     highlightLength_ = 0;
@@ -12,6 +13,8 @@ void ResponseSearch::reset() {
 }
 
 void ResponseSearch::search(HWND editor, bool richEdit, const wstring& query) {
+    if (query==query_) return;
+    query_=query;
     if (query.empty()) {
         index_ = {};
         return;

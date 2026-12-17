@@ -17,6 +17,7 @@ struct MainWindowServices {
     std::function<bool()> restoreBackup;
     std::function<std::wstring(const AppData&)> saveConflictCopy;
     std::function<WorkspaceSave(const AppData&, const SaveDelta&)> saveChanges{};
+    std::function<ResponseBody(const std::string&)> storedResponse{};
 };
 
 int runMainWindow(HINSTANCE instance, int showCommand, const MainWindowServices& services);

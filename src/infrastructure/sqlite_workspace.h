@@ -11,6 +11,7 @@ public:
     ~SqliteWorkspace();
     WorkspaceLoad load(AppData& data);
     WorkspaceSave saveChanges(const AppData& data, const SaveDelta& changes);
+    ResponseBody storedResponse(const std::string& id) const;
     bool saveLayout(const AppData& data);
     bool restoreBackup();
     std::wstring saveConflictCopy(const AppData& data) const;

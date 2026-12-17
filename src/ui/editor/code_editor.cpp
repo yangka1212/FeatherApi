@@ -21,13 +21,17 @@ wstring richText(HWND editor) {
     return value;
 }
 
-void style(HWND editor, bool json, COLORREF foreground) {
+static void styleRange(HWND editor, bool json, COLORREF foreground, int line) {
+    const auto startLine = line < 0 ? -1 : SendMessageW(editor, EM_LINEINDEX, line, 0);
+    const auto endLine = startLine < 0 ? -1 : startLine + SendMessageW(editor, EM_LINELENGTH, startLine, 0);
+    const bool partial = startLine >= 0 && endLine > startLine;
     CHARFORMAT2W format{};
     format.cbSize = sizeof(format);
     format.dwMask = CFM_COLOR | CFM_BOLD | CFM_BACKCOLOR;
     format.crTextColor = foreground;
     format.dwEffects = CFE_AUTOBACKCOLOR;
-    SendMessageW(editor, EM_SETCHARFORMAT, SCF_ALL, (LPARAM)&format);
+    if (partial) SendMessageW(editor, EM_SETSEL, startLine, endLine);
+    SendMessageW(editor, EM_SETCHARFORMAT, partial ? SCF_SELECTION : SCF_ALL, (LPARAM)&format);
     format.dwMask = CFM_COLOR | CFM_BOLD;
     format.dwEffects = 0;
     PARAFORMAT2 paragraph{};
@@ -35,7 +39,7 @@ void style(HWND editor, bool json, COLORREF foreground) {
     paragraph.dwMask = PFM_LINESPACING;
     paragraph.bLineSpacingRule = 5;
     paragraph.dyLineSpacing = 24;
-    SendMessageW(editor, EM_SETSEL, 0, -1);
+    if (!partial) SendMessageW(editor, EM_SETSEL, 0, -1);
     SendMessageW(editor, EM_SETPARAFORMAT, 0, (LPARAM)&paragraph);
     // Bound per-token native messages for large request and response bodies.
     if (json && GetWindowTextLengthW(editor) <= 512 * 1024) {
@@ -43,7 +47,8 @@ void style(HWND editor, bool json, COLORREF foreground) {
         size_t first = text.find_first_not_of(L" \t\r\n");
         if (first != wstring::npos && (text[first] == L'{' || text[first] == L'[')) {
             size_t spans = 0;
-            for (size_t i = 0; i < text.size() && spans < 20000;) {
+            const size_t limit = partial ? std::min(text.size(), (size_t)endLine) : text.size();
+            for (size_t i = partial ? (size_t)startLine : 0; i < limit && spans < 20000;) {
                 size_t start = i;
                 COLORREF color = RGB(100, 116, 139);
                 bool bold = false;
@@ -86,7 +91,11 @@ void style(HWND editor, bool json, COLORREF foreground) {
     }
 }
 
-void restyleEditable(HWND editor, bool json, COLORREF foreground) {
+void style(HWND editor, bool json, COLORREF foreground) {
+    styleRange(editor, json, foreground, -1);
+}
+
+void restyleEditable(HWND editor, bool json, COLORREF foreground, int line) {
     IUnknown* richEdit = nullptr;
     ITextDocument* document = nullptr;
     SendMessageW(editor, EM_GETOLEINTERFACE, 0, (LPARAM)&richEdit);
@@ -108,7 +117,7 @@ void restyleEditable(HWND editor, bool json, COLORREF foreground) {
     const LRESULT eventMask = SendMessageW(editor, EM_SETEVENTMASK, 0, 0);
     const bool visible = (GetWindowLongPtrW(editor, GWL_STYLE) & WS_VISIBLE) != 0;
     if (visible) SendMessageW(editor, WM_SETREDRAW, FALSE, 0);
-    style(editor, json, foreground);
+    styleRange(editor, json, foreground, line);
     SendMessageW(editor, EM_EXSETSEL, 0, (LPARAM)&selection);
     SendMessageW(editor, EM_SETSCROLLPOS, 0, (LPARAM)&scroll);
     SendMessageW(editor, EM_SETMODIFY, modified, 0);

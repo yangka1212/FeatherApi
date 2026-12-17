@@ -4,6 +4,7 @@
 #include "platform/windows.h"
 #include <winsqlite/winsqlite3.h>
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -221,6 +222,56 @@ void caseColumnUpdates() {
           "large case writes still check versions before committing");
 }
 
+void lazyResponses() {
+    Sandbox tmp;
+    const auto json = tmp.root / "lazy.json";
+    const auto db = tmp.root / "lazy.db";
+    write(json, seed);
+    {
+        Client migrated(json);
+        check(migrated.at(0).cases[0]->responseBody.pending(), "migration releases verified response buffers");
+        for(auto& item:migrated.at(0).cases)
+            item->responseBody=ResponseBody(string(3145728,'x'),string(2097152,'y'));
+        check(migrated.save({true, {}, {}})==WorkspaceSave::Saved,"seed 10 MiB response workspace");
+    }
+    const auto start = std::chrono::steady_clock::now();
+    Client reader(json);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    std::cout << "10 MiB response workspace startup (us): "
+              << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() << '\n';
+    auto& item = *reader.at(0).cases[0];
+    check(item.responseBody.pending() && reader.at(0).cases[1]->responseBody.pending() &&
+          reader.baseline.matches(reader.data) && planSave(reader.data, reader.baseline, {true, {}, {}}).empty() &&
+          !item.responseBody.residentBytes(), "startup and dirty checks do not fetch response blobs");
+    item.name = "renamed";
+    const auto blocked=tmp.root / "lazy.db.bak.1";
+    const auto held=CreateFileW(blocked.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    check(held!=INVALID_HANDLE_VALUE,"hold old backup open without delete sharing");
+    check(reader.save({true, {}, {}})==WorkspaceSave::BackupFailed &&
+          Client(json).at(0).cases[0]->name!="renamed" && item.responseBody.pending(),
+          "a blocked backup publication rolls back metadata without losing a deferred response");
+    CloseHandle(held);
+    check(reader.save({true, {}, {}}) == WorkspaceSave::Saved && item.responseBody.pending() &&
+          reader.baseline.cases.at(item.id).responseBody.pending(),
+          "metadata-only save and backup keep the model and baseline lazy");
+    auto view = item.responseBody;
+    check(view.load() && view.residentBytes() == 5 * 1024 * 1024 && item.responseBody.pending() &&
+          view.sameSnapshot(item.responseBody), "temporary view resolves both columns after a metadata revision");
+    const auto exported = reader.store.saveConflictCopy(reader.data);
+    check(!exported.empty() && reader.at(0).cases[1]->responseBody.pending(),
+          "conflict export streams bodies without retaining all of them");
+    {
+        Connection writer(db);
+        writer.exec("UPDATE cases SET raw=x'61',version='different' WHERE id='test'");
+    }
+    check(!item.responseBody.load() && item.responseBody.pending() && view.raw().size()==3145728 &&
+          reader.store.saveConflictCopy(reader.data).empty(),
+          "an unavailable version cannot silently mix newer data or export a partial workspace");
+    item.name = "stale";
+    check(reader.save({true, {}, {}}) == WorkspaceSave::Conflict, "a stale lazy case cannot overwrite newer data");
+    check(fs::file_size(tmp.root / "lazy.db.bak.1")>=10*1024*1024, "lazy rename retains a pre-write backup");
+}
+
 void protection() {
     Sandbox tmp;
     const auto json = tmp.root / "new.json";
@@ -300,6 +351,7 @@ int main() {
     try {
         migrationAndSaving();
         caseColumnUpdates();
+        lazyResponses();
         protection();
         return 0;
     } catch (const std::exception& error) {

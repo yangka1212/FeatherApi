@@ -2,6 +2,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <functional>
+#include <stdexcept>
 #include <map>
 #include <string>
 #include <utility>
@@ -26,18 +28,44 @@ public:
         data_ = std::make_shared<const Text>(Text{std::move(raw), std::move(formatted)});
     }
 
+    // A deferred copy holds only a versioned reader. Resolve on a short-lived
+    // copy so a tab or a workspace baseline never pins every response it saw.
+    using Reader = std::function<bool(std::string&, std::string&)>;
+    static ResponseBody deferred(Reader read) {
+        ResponseBody result;
+        result.reader_ = std::make_shared<const Reader>(std::move(read));
+        return result;
+    }
+    bool pending() const { return reader_ && !data_; }
+    bool load() const {
+        if (!pending()) return true;
+        Text value;
+        if (!(*reader_)(value.raw, value.formatted)) return false;
+        if (value.raw == value.formatted) value.formatted = {};
+        data_ = std::make_shared<const Text>(std::move(value));
+        return true;
+    }
+    bool sameSnapshot(const ResponseBody& other) const {
+        return reader_ ? reader_ == other.reader_ : !other.reader_ && data_ == other.data_;
+    }
+    size_t residentBytes() const {
+        return data_ ? data_->raw.size() + data_->formatted.size() : 0;
+    }
     const std::string& raw() const { return text().raw; }
     const std::string& formatted() const { return hasFormatting() ? text().formatted : raw(); }
     bool hasFormatting() const { return !text().formatted.empty(); }
     bool operator==(const ResponseBody& other) const {
-        return data_ == other.data_ ||
-               (raw() == other.raw() && text().formatted == other.text().formatted);
+        if (sameSnapshot(other)) return true;
+        auto a = *this, b = other;
+        return a.load() && b.load() && a.raw() == b.raw() && a.text().formatted == b.text().formatted;
     }
 
 private:
     struct Text { std::string raw, formatted; };
-    std::shared_ptr<const Text> data_;
+    mutable std::shared_ptr<const Text> data_;
+    std::shared_ptr<const Reader> reader_;
     const Text& text() const {
+        if (!load()) throw std::runtime_error("Unavailable response revision");
         static const Text empty;
         return data_ ? *data_ : empty;
     }

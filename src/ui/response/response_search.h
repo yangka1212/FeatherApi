@@ -14,6 +14,7 @@ public:
 
 private:
     ResponseMatches index_;
+    std::wstring query_;
     std::vector<size_t> highlights_;
     size_t highlightLength_ = 0, highlightCurrent_ = std::wstring::npos;
     bool painting_ = false;

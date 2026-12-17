@@ -5,13 +5,16 @@
 
 namespace {
 CaseChange changedFields(const ApiRequestCase& item, const CaseContent& previous) {
-    const auto& before = previous.responseBody;
-    const auto& after = item.responseBody;
+    auto before = previous.responseBody;
+    auto after = item.responseBody;
     const bool payload = !previous.request.matches(item) || previous.summary != item.responseSummary ||
                          !sameEntries(previous.headers, item.responseHeaders);
     // The tab and baseline usually share their immutable response. In that
     // case even a large body requires no byte comparisons on a rename.
-    if (&before.raw() == &after.raw()) return {&item, payload, false, false};
+    if (before.sameSnapshot(after)) return {&item, payload, false, false};
+    // Never substitute an empty response for an unavailable revision. The
+    // version-checked writer will reject a stale row or missing source.
+    if (!before.load() || !after.load()) return {&item, payload, true, true};
     const bool pretty = before.hasFormatting() != after.hasFormatting() ||
                         (before.hasFormatting() && before.formatted() != after.formatted());
     return {&item, payload, before.raw() != after.raw(), pretty};

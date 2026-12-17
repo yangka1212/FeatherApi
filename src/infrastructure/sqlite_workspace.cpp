@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <climits>
 #include <unordered_map>
 
@@ -245,7 +246,8 @@ void writeCases(const Database& db, const std::vector<CaseChange>& changes, cons
         command->bind(1, row.id);
         if (change.payload) command->bind(2, workspace_codec::caseText(row));
         command->bind(3, version);
-        const auto& body = row.responseBody;
+        auto body = row.responseBody;
+        if ((change.raw || change.pretty) && !body.load()) throw WorkspaceSave::Conflict;
         if (change.raw) command->borrowBlob(4, body.raw());
         if (change.pretty) {
             static const string empty;
@@ -344,7 +346,7 @@ bool hasJournal(const wstring& path) {
 void tuneCaseWrites(const Database& db, const wstring& path, const SaveDelta& delta) {
     const bool large = std::any_of(delta.cases.begin(), delta.cases.end(), [](const CaseChange& change) {
         const auto& body = change.row->responseBody;
-        return body.raw().size() >= 1024 * 1024 || (body.hasFormatting() && body.formatted().size() >= 1024 * 1024);
+        return body.pending() || body.residentBytes() >= 1024 * 1024;
     });
     if (!large) return;
     // SQLite can still read overflow pages of unchanged columns when updating
@@ -363,7 +365,36 @@ struct SqliteWorkspace::Session {
     Versions requests, cases;
     bool hasBackup = false;
 
-    void read(const wstring& path, AppData& data) {
+    // Metadata-only updates advance the version without changing the BLOBs.
+    // Replacing either BLOB starts a new identity for future readers.
+    struct Revision {
+        std::mutex mutex;
+        string value;
+        explicit Revision(string token):value(std::move(token)){}
+    };
+    std::unordered_map<string, std::shared_ptr<Revision>> revisions;
+
+    ResponseBody response(const wstring& path, const string& id) const {
+        return ResponseBody::deferred([path, id, version = revisions.at(id)](string& raw, string& pretty) {
+            try {
+                Database db(path, SQLITE_OPEN_READONLY);
+                Statement row(db, "SELECT raw,pretty FROM cases WHERE id=? AND version=?");
+                row.bind(1, id);
+                {
+                    std::lock_guard<std::mutex> guard(version->mutex);
+                    row.bind(2, version->value);
+                }
+                if (!row.row()) return false;
+                raw = row.text(0, true);
+                pretty = row.text(1, true);
+                return true;
+            } catch (const Failure&) {
+                return false;
+            }
+        });
+    }
+
+    void read(const wstring& path, AppData& data, bool verifyBodies = false) {
         Database db(path);
         db.exec("BEGIN");
         Statement version(db, "PRAGMA user_version");
@@ -381,14 +412,17 @@ struct SqliteWorkspace::Session {
         data.requestPanelHeightManual = meta.number(3) != 0;
         // Read in display order. A parent must precede its children. Invalid
         // references, missing rows and orphan payloads cannot load as empty data.
-        Statement rows(db, R"sql(
+        // typeof() validates storage classes without copying overflow BLOBs.
+        const string query = string(R"sql(
             SELECT c.kind,c.id,c.parent,c.position,c.name,c.expanded,
-                   r.payload,r.version,t.payload,t.version,t.raw,t.pretty
+                   r.payload,r.version,t.payload,t.version,)sql") +
+            (verifyBodies ? "t.raw,t.pretty" : "typeof(t.raw),typeof(t.pretty)") + R"sql(
             FROM catalog c
             LEFT JOIN requests r ON c.kind='request' AND r.id=c.id
             LEFT JOIN cases t ON c.kind='case' AND t.id=c.id
             ORDER BY c.position
-        )sql");
+        )sql";
+        Statement rows(db, query.c_str());
         std::vector<ApiFolder*> parents;
         ApiRequest* request = nullptr;
         while (rows.row()) {
@@ -398,8 +432,15 @@ struct SqliteWorkspace::Session {
                 require(request && request->id == item.parent);
                 auto child = workspace_codec::parseCase(rows.text(8));
                 require(child && child->id == item.id);
-                child->responseBody = ResponseBody(rows.text(10, true), rows.text(11, true));
-                cases.emplace(item.id, rows.text(9));
+                const auto revision = rows.text(9);
+                cases.emplace(item.id, revision);
+                revisions.emplace(item.id, std::make_shared<Revision>(revision));
+                if (verifyBodies) {
+                    child->responseBody = ResponseBody(rows.text(10, true), rows.text(11, true));
+                } else {
+                    require(rows.text(10) == "blob" && rows.text(11) == "blob");
+                    child->responseBody = response(path, item.id);
+                }
                 request->cases.push_back(std::move(child));
             } else {
                 while (!parents.empty() && parents.back()->id != item.parent) parents.pop_back();
@@ -480,13 +521,22 @@ struct SqliteWorkspace::Session {
             for (const auto& [key, item] : catalog) {
                 if (next.count(key)) continue;
                 if (item.kind == "request") requests.erase(item.id);
-                if (item.kind == "case") cases.erase(item.id);
+                if (item.kind == "case") { cases.erase(item.id); revisions.erase(item.id); }
             }
             catalogVersion = token;
             catalog = std::move(next);
         }
         for (auto* request : delta.requests) requests[request->id] = token;
-        for (const auto& change : delta.cases) cases[change.row->id] = token;
+        for (const auto& change : delta.cases) {
+            const auto& id = change.row->id;
+            cases[id] = token;
+            if (change.raw || change.pretty) revisions[id] = std::make_shared<Revision>(token);
+            else {
+                auto& revision = *revisions.at(id);
+                std::lock_guard<std::mutex> guard(revision.mutex);
+                revision.value = token;
+            }
+        }
     }
 };
 
@@ -523,9 +573,19 @@ WorkspaceLoad SqliteWorkspace::load(AppData& data) {
         Temporary prepared(path_);
         try {
             createDatabase(prepared.path, source);
-            loaded->read(prepared.path, contents);
+            loaded->read(prepared.path, contents, true);
             require(WorkspaceContent::from(source).matches(contents));
             if (legacy_.publishMigration(prepared.path, path_, source)) {
+                // Temporary filenames cease to exist after publication.
+                // Bind the verified cases to the final file and release the
+                // migration buffers before handing the model to the UI.
+                const auto defer = [&](const auto& self, ApiFolder& folder) -> void {
+                    for (auto& request : folder.requests)
+                        for (auto& item : request->cases)
+                            item->responseBody = loaded->response(path_, item->id);
+                    for (auto& child : folder.children) self(self, *child);
+                };
+                for (auto& root : contents.folders) defer(defer, *root);
                 data = std::move(contents);
                 session_ = std::move(loaded);
                 return state;
@@ -570,6 +630,10 @@ WorkspaceSave SqliteWorkspace::saveChanges(const AppData& data, const SaveDelta&
     return WorkspaceSave::Saved;
 }
 
+ResponseBody SqliteWorkspace::storedResponse(const string& id) const {
+    return session_->response(path_, id);
+}
+
 bool SqliteWorkspace::saveLayout(const AppData& data) {
     return session_ && legacy_.saveLayout(data);
 }
@@ -591,7 +655,7 @@ bool SqliteWorkspace::restoreBackup() {
         if (!CopyFileW(file.c_str(), candidate.path.c_str(), TRUE)) continue;
         try {
             AppData restored;
-            Session{}.read(candidate.path, restored);
+            Session{}.read(candidate.path, restored, true);
         } catch (const Failure&) {
             continue;
         }

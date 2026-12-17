@@ -15,6 +15,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         [&](const AppData& data){return workspace.saveLayout(data);},
         [&]{return workspace.restoreBackup();},
         [&](const AppData& data){return workspace.saveConflictCopy(data);},
-        [&](const AppData& data,const SaveDelta& changes){return workspace.saveChanges(data,changes);}};
+        [&](const AppData& data,const SaveDelta& changes){return workspace.saveChanges(data,changes);},
+        [&](const std::string& id){return workspace.storedResponse(id);}};
     return runMainWindow(instance, showCommand, services);
 }
