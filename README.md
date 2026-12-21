@@ -26,11 +26,11 @@ FeatherApi is an ultra-lightweight API debugging tool for Windows.
 | Core language | C++17 |
 | UI technology | **Native Windows Win32 API + Common Controls** |
 | HTTP implementation | Windows WinHTTP |
-| Workspace | Windows built-in SQLite (winsqlite3.dll) |
+| Workspace | SQLite compiled into the EXE |
 | Third-party runtime | No Electron / No .NET Runtime required |
-| x64 Release size | v3.4.0 unsigned build, approximately 671 KiB ZIP and 1212 KiB EXE |
+| x64 Release size | Approximately 1.51 MiB for the unsigned EXE with SQLite |
 
-FeatherApi stays lightweight by relying only on Windows system components, so no additional dependencies are required.
+The EXE includes SQLite and uses Windows components for the UI and networking. Older systems automatically fall back to legacy DPI and WinHTTP proxy APIs.
 
 ## Download and Build
 
@@ -56,13 +56,13 @@ See the [real scenario test guide](docs/real-testing.md) (Chinese) for scope, re
 
 ## Data Location
 
-On Windows 10 and 11, FeatherApi uses the system SQLite library and stores the workspace in
+FeatherApi stores the SQLite workspace in
 
 ```text
 %LOCALAPPDATA%\FeatherApi-Win32\data.db
 ```
 
-Close older versions and back up the workspace folder before upgrading. Version 3.4.0 opens existing 3.2.0 and 3.3.0 databases directly. If the folder contains only a legacy `data.json`, the app imports it and preserves the original. Subsequent changes to the database and the old JSON file do not sync.
+Close older versions and back up the workspace folder before upgrading. Version 3.5.0 opens databases from versions 3.2.0 through 3.4.0 directly. If the folder contains only a legacy `data.json`, the app imports it and preserves the original. Subsequent changes to the database and the old JSON file do not sync.
 
 Ctrl+S saves the current request or case and pending catalog changes. Other tabs keep their drafts. Ctrl+Shift+S saves all changes. Both shortcuts save in the background. Edits made while saving remain unsaved until the next save. Saved response bodies load when you view them.
 

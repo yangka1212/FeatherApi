@@ -207,6 +207,29 @@ def urls_equivalent(left: str, right: str) -> bool:
             parse_qsl(b.query, keep_blank_values=True))
 
 
+def use_per_monitor_dpi() -> None:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    try:
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except AttributeError:
+        pass
+    try:
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+        if shcore.SetProcessDpiAwareness(2) == 0:
+            return
+    except (OSError, AttributeError):
+        pass
+    user32.SetProcessDPIAware.argtypes = []
+    user32.SetProcessDPIAware.restype = wintypes.BOOL
+    require(bool(user32.SetProcessDPIAware()),
+            "测试进程无法启用 DPI 感知，屏幕物理像素坐标不可靠")
+
+
 class Win32Window:
     def __init__(self, pid: int):
         self.pid = pid
@@ -234,6 +257,41 @@ class Win32Window:
         u.SendMessageTimeoutW.restype = ctypes.c_ssize_t
         u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
         u.PostMessageW.restype = wintypes.BOOL
+
+    def dpi(self, hwnd: int = 0) -> int:
+        u = self.user32
+        target = hwnd or self.hwnd
+        get_dpi = getattr(u, "GetDpiForWindow", None)
+        if get_dpi:
+            get_dpi.argtypes = [wintypes.HWND]
+            get_dpi.restype = wintypes.UINT
+            dpi = get_dpi(target)
+            if dpi:
+                return dpi
+        try:
+            monitor_dpi = ctypes.WinDLL("shcore").GetDpiForMonitor
+        except (OSError, AttributeError):
+            monitor_dpi = None
+        if monitor_dpi:
+            u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            u.MonitorFromWindow.restype = wintypes.HANDLE
+            monitor_dpi.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                    ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+            x, y = wintypes.UINT(), wintypes.UINT()
+            if monitor_dpi(u.MonitorFromWindow(target, 2), 0, ctypes.byref(x), ctypes.byref(y)) == 0 and x.value:
+                return x.value
+        u.GetDC.argtypes = [wintypes.HWND]
+        u.GetDC.restype = wintypes.HDC
+        u.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        caps = ctypes.WinDLL("gdi32").GetDeviceCaps
+        caps.argtypes = [wintypes.HDC, ctypes.c_int]
+        dc = u.GetDC(None)
+        if not dc:
+            return 96
+        try:
+            return caps(dc, 88) or 96  # LOGPIXELSX
+        finally:
+            u.ReleaseDC(None, dc)
 
     def locate(self) -> int:
         found = []
@@ -287,6 +345,13 @@ class Win32Window:
 
     def click(self, control_id: int) -> None:
         self.send(self.control(control_id), BM_CLICK)
+        if control_id == IDC_SAVE:
+            # BM_CLICK returns before the background SQLite transaction commits.
+            deadline = time.monotonic() + 10
+            while self.text(IDC_SAVE) == "保存中":
+                require(time.monotonic() < deadline, "等待后台保存完成超时")
+                time.sleep(0.05)
+            require(self.text(IDC_SAVE) != "保存失败", "后台保存失败")
 
     def close(self) -> None:
         if self.hwnd and self.user32.IsWindow(self.hwnd):

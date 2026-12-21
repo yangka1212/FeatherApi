@@ -2,7 +2,7 @@
 #include "platform/encoding.h"
 #include "platform/identity.h"
 #include "platform/windows.h"
-#include <winsqlite/winsqlite3.h>
+#include <sqlite3.h>
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -89,6 +89,22 @@ const string seed = R"json({
       {"Id":"same","Name":"text","ResponseRawBody":"only raw"}]},
       {"Id":"b","Name":"B","Url":"https://example.invalid/b"}]}]
 })json";
+
+void workspaceDirectories() {
+    Sandbox tmp;
+    const auto parent = tmp.root / L"子目录" / "nested";
+    const auto json = parent / "data.json";
+    Client first(json);
+    check(fs::exists(parent / "data.db"), "first launch creates nested workspace directories");
+    Client second(json);
+    check(first.baseline == second.baseline, "reopen workspace in an existing directory");
+    SqliteWorkspace blocked((parent / "data.db" / "child.json").wstring());
+    AppData data;
+    check(blocked.load(data) == WorkspaceLoad::Unreadable, "file cannot act as a workspace directory");
+    fs::remove(parent / "data.db");
+    fs::remove(parent);
+    fs::remove(parent.parent_path());
+}
 
 void migrationAndSaving() {
     Sandbox tmp;
@@ -272,6 +288,26 @@ void lazyResponses() {
     check(fs::file_size(tmp.root / "lazy.db.bak.1")>=10*1024*1024, "lazy rename retains a pre-write backup");
 }
 
+void walBackup() {
+    Sandbox tmp;
+    const auto json = tmp.root / "wal.json";
+    write(json, seed);
+    Client first(json);
+    // Keep a committed change in the WAL while the app takes its first snapshot.
+    Connection writer(tmp.root / "wal.db");
+    writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
+                "UPDATE catalog SET name='写入日志' WHERE kind='folder' AND id='root'");
+    check(fs::file_size(tmp.root / "wal.db-wal") > 32, "workspace has a populated WAL");
+    Client editor(json);
+    check(editor.folder().name == "写入日志", "read committed rows from a live WAL");
+    editor.folder().name = "new name";
+    check(editor.save({true, {}, {}}) == WorkspaceSave::Saved && Client(json).folder().name == "new name",
+          "commit a workspace change in WAL mode");
+    fs::copy_file(tmp.root / "wal.db.bak.1", tmp.root / "snapshot.db");
+    check(Client(tmp.root / "snapshot.json").folder().name == "写入日志",
+          "online backup includes the WAL commit but excludes the later edit");
+}
+
 void protection() {
     Sandbox tmp;
     const auto json = tmp.root / "new.json";
@@ -349,9 +385,11 @@ void protection() {
 
 int main() {
     try {
+        workspaceDirectories();
         migrationAndSaving();
         caseColumnUpdates();
         lazyResponses();
+        walBackup();
         protection();
         return 0;
     } catch (const std::exception& error) {

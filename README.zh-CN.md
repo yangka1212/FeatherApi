@@ -26,11 +26,11 @@ FeatherApi 是一款面向 Windows 的极致轻量级 API 调试工具。
 | 底层开发语言 | C++17 |
 | UI 技术 | **Windows 原生 Win32 API + Common Controls** |
 | HTTP 实现 | Windows WinHTTP |
-| 工作区 | Windows 内置 SQLite（winsqlite3.dll） |
+| 工作区 | SQLite 静态编译进 EXE |
 | 第三方运行时 | 无 Electron / 无 .NET Runtime 要求 |
-| x64 Release 体积 | v3.4.0 未签名构建，ZIP 约 671 KiB，EXE 1212 KiB |
+| x64 Release 体积 | 含 SQLite 的未签名 EXE 约 1.51 MiB |
 
-FeatherApi 的轻量来自架构选择：只依赖 Windows 系统组件，无需安装额外依赖即可使用。
+EXE 已包含 SQLite，界面与网络使用 Windows 系统组件。旧系统会自动回退到传统 DPI 和 WinHTTP 代理接口。
 
 ## 获取与构建
 
@@ -58,13 +58,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-real.ps1
 
 日常操作、快捷键与交互回归说明见 [交互说明](docs/interaction.md)。
 
-默认工作区使用 Windows 10/11 自带的 SQLite，数据文件位于
+默认工作区的 SQLite 数据文件位于
 
 ```text
 %LOCALAPPDATA%\FeatherApi-Win32\data.db
 ```
 
-v3.4.0 可直接打开 v3.2.0 和 v3.3.0 创建的数据库。首次运行时如果只有旧版 `data.json`，程序会自动导入并保留原文件。之后数据库与旧 JSON 各自保存，数据不会双向同步。升级前请先退出旧版本，备份整个工作区文件夹。
+v3.5.0 可直接打开 v3.2.0 至 v3.4.0 创建的数据库。首次运行时如果只有旧版 `data.json`，程序会自动导入并保留原文件。之后数据库与旧 JSON 各自保存，数据不会双向同步。升级前请先退出旧版本，备份整个工作区文件夹。
 
 Ctrl+S 保存当前接口或用例以及待提交的目录结构变更。其他标签的草稿会保留。Ctrl+Shift+S 保存全部。两种操作都在后台执行，保存期间的新修改会保留到下次保存。已保存的用例响应正文在查看时按需加载。
 

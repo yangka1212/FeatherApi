@@ -20,7 +20,7 @@ import time
 from urllib.parse import urlsplit
 
 from real_e2e import (E2EFailure, Win32Window, force_stop, isolated_workspace,
-                      launch, read_data, report, require, stop, until, wait_http)
+                      launch, read_data, report, require, stop, until, use_per_monitor_dpi, wait_http)
 
 
 SEED_FOLDER_ID = "core-e2e-source-folder"
@@ -142,8 +142,6 @@ def configure_more_win32(window: Win32Window) -> None:
     u.IsWindowEnabled.restype = wintypes.BOOL
     u.IsIconic.argtypes = [wintypes.HWND]
     u.IsIconic.restype = wintypes.BOOL
-    u.GetDpiForWindow.argtypes = [wintypes.HWND]
-    u.GetDpiForWindow.restype = ctypes.c_uint
     u.SetForegroundWindow.argtypes = [wintypes.HWND]
     u.SetForegroundWindow.restype = wintypes.BOOL
 
@@ -353,7 +351,7 @@ def save(window: Win32Window, data_path: Path) -> dict:
 
 def click_tab(window: Win32Window, control_id: int, index: int) -> None:
     tab = window.control(control_id)
-    dpi = window.user32.GetDpiForWindow(tab)
+    dpi = window.dpi(tab)
     scale = dpi / 96.0
     x, y = round((34 + index * 68) * scale), round(15 * scale)
     position = (y << 16) | x
@@ -517,6 +515,7 @@ def count_requests(folder: dict) -> int:
 
 def run(args: argparse.Namespace) -> None:
     require(sys.platform == "win32", "核心端到端测试需要 Windows 交互式桌面")
+    use_per_monitor_dpi()
     exe = args.exe.resolve()
     require(exe.is_file(), f"找不到正式 EXE: {exe}")
     live_base = urlsplit(args.live_base_url)

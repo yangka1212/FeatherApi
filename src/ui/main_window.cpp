@@ -1,4 +1,5 @@
 #include "ui/main_window.h"
+#include "ui/dpi.h"
 #include "ui/environment_page.h"
 #include "ui/response/response_search.h"
 #include "ui/sidebar_tree.h"
@@ -1169,7 +1170,7 @@ void selectTreeTab(const std::shared_ptr<TabState>& tab) {
 constexpr int SMALL_DIALOG_LABEL=910;
 constexpr int SMALL_DIALOG_COMBO=911;
 struct SmallDialogState { FolderPickerContext* folder=nullptr;HFONT body=nullptr,heading=nullptr; };
-int dialogPx(HWND h,int value){return MulDiv(value,(int)GetDpiForWindow(h),96);}
+int dialogPx(HWND h,int value){return MulDiv(value,(int)uiDpi::forWindow(h),96);}
 SmallDialogState* smallDialogState(HWND h){return (SmallDialogState*)GetWindowLongPtrW(h,GWLP_USERDATA);}
 
 void updateSmallDialogFonts(HWND h) {
@@ -1278,10 +1279,10 @@ LRESULT CALLBACK smallDialogButtonProc(HWND h,UINT message,WPARAM w,LPARAM l,UIN
 }
 void destroySmallDialogState(HWND h){auto* state=smallDialogState(h);if(!state)return;SetWindowLongPtrW(h,GWLP_USERDATA,0);if(state->body)DeleteObject(state->body);if(state->heading)DeleteObject(state->heading);delete state;}
 HWND createSmallDialog(const wchar_t* className,const wchar_t* title,void* data) {
-    UINT dpi=GetDpiForWindow(gWindow);DWORD style=WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN;
+    UINT dpi=uiDpi::forWindow(gWindow);DWORD style=WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN;
     DWORD exStyle=WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT;
     RECT frame{0,0,MulDiv(480,(int)dpi,96),MulDiv(194,(int)dpi,96)};
-    AdjustWindowRectExForDpi(&frame,style,FALSE,exStyle,dpi);
+    uiDpi::adjustFrame(frame,style,exStyle,dpi);
     int width=frame.right-frame.left,height=frame.bottom-frame.top;RECT owner{};GetWindowRect(gWindow,&owner);
     return CreateWindowExW(exStyle,className,title,style,owner.left+(owner.right-owner.left-width)/2,owner.top+(owner.bottom-owner.top-height)/2,width,height,gWindow,nullptr,gInstance,data);
 }
@@ -3702,7 +3703,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     case WM_CREATE: {
         gWindow=h;INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TREEVIEW_CLASSES|ICC_TAB_CLASSES|ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&controls);
         gRichEditModule=LoadLibraryW(L"Msftedit.dll");
-        gDpi=GetDpiForWindow(h);recreateFonts();
+        gDpi=uiDpi::forWindow(h);recreateFonts();
         gSidebarBrush=CreateSolidBrush(COLOR_SIDEBAR);gWhiteBrush=CreateSolidBrush(RGB(255,255,255));gAccentBrush=CreateSolidBrush(COLOR_ACCENT);gSelectedBrush=CreateSolidBrush(COLOR_SELECTED);gHoverBrush=CreateSolidBrush(COLOR_HOVER);gBorderBrush=CreateSolidBrush(COLOR_BORDER);createControls();
         TreeView_SetBkColor(gTree,COLOR_SIDEBAR);TreeView_SetTextColor(gTree,COLOR_PRIMARY);TreeView_SetLineColor(gTree,COLOR_BORDER);TreeView_SetItemHeight(gTree,px(30));
         ListView_SetBkColor(gKvList,RGB(255,255,255));ListView_SetTextColor(gKvList,COLOR_PRIMARY);ListView_SetTextBkColor(gKvList,CLR_NONE);
@@ -4055,7 +4056,8 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
 
 int runMainWindow(HINSTANCE instance,int showCommand,const MainWindowServices& services) {
     gServices=services;
-    gInstance=instance;CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);gDpi=GetDpiForSystem();
+    uiDpi::initialize();
+    gInstance=instance;CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);gDpi=uiDpi::system();
     WNDCLASSW findPanelClass{};findPanelClass.hInstance=instance;findPanelClass.lpfnWndProc=responseFindPanelProc;findPanelClass.lpszClassName=L"FeatherApiResponseFind";findPanelClass.hCursor=LoadCursorW(nullptr,IDC_ARROW);findPanelClass.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&findPanelClass);
     WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"FeatherApiWindow";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(IDI_FEATHERAPI));wc.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);wc.style=CS_DBLCLKS;RegisterClassW(&wc);
     HWND window=CreateWindowW(wc.lpszClassName,L"FeatherApi",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,px(1280),px(820),nullptr,nullptr,instance,nullptr);

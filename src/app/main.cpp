@@ -2,7 +2,6 @@
 #include "infrastructure/sqlite_workspace.h"
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const auto legacyPath = win32DataPath();
     SqliteWorkspace workspace(legacyPath);
     const MainWindowServices services{

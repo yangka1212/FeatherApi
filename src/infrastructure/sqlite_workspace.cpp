@@ -2,8 +2,9 @@
 #include "infrastructure/storage_codec.h"
 #include "platform/encoding.h"
 #include "platform/identity.h"
+#include "platform/files.h"
 #include "platform/windows.h"
-#include <winsqlite/winsqlite3.h>
+#include <sqlite3.h>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -337,9 +338,8 @@ wstring databasePath(const wstring& legacy) {
 }
 
 bool hasJournal(const wstring& path) {
-    std::error_code ec;
     for (const auto* suffix : {L"-journal", L"-wal", L"-shm"})
-        if (fs::exists(path + suffix, ec) || ec) return true;
+        if (winFiles::state(path + suffix) != winFiles::State::Missing) return true;
     return false;
 }
 
@@ -549,27 +549,26 @@ WorkspaceLoad SqliteWorkspace::load(AppData& data) {
     missingWithBackup_ = false;
     damagedCopy_.clear();
     if (path_.empty()) return WorkspaceLoad::Unreadable;
-    std::error_code error;
-    const bool missing = !fs::exists(path_, error);
-    if (error) return WorkspaceLoad::Unreadable;
+    const auto database = winFiles::state(path_);
+    if (database == winFiles::State::Error) return WorkspaceLoad::Unreadable;
     auto loaded = std::make_unique<Session>();
     AppData contents;
-    if (missing) {
+    if (database == winFiles::State::Missing) {
         // A stranded journal or old snapshot is evidence that this is not
         // a first launch. Never replace newer work with a stale JSON seed.
         if (hasJournal(path_)) return WorkspaceLoad::Unreadable;
         for (int i = 1; i <= 3; ++i) {
-            if (fs::exists(path_ + L".bak." + std::to_wstring(i), error)) {
+            const auto backup = winFiles::state(path_ + L".bak." + std::to_wstring(i));
+            if (backup == winFiles::State::Present) {
                 missingWithBackup_ = true;
                 return WorkspaceLoad::DatabaseMissing;
             }
-            if (error) return WorkspaceLoad::Unreadable;
+            if (backup == winFiles::State::Error) return WorkspaceLoad::Unreadable;
         }
         AppData source;
         const auto state = legacy_.load(source);
         if (state != WorkspaceLoad::Loaded && state != WorkspaceLoad::Missing) return state;
-        fs::create_directories(fs::path(path_).parent_path(), error);
-        if (error) return WorkspaceLoad::Unreadable;
+        if (!winFiles::ensureParentDirectory(path_)) return WorkspaceLoad::Unreadable;
         Temporary prepared(path_);
         try {
             createDatabase(prepared.path, source);
@@ -590,7 +589,7 @@ WorkspaceLoad SqliteWorkspace::load(AppData& data) {
                 session_ = std::move(loaded);
                 return state;
             }
-            if (!fs::exists(path_, error)) return WorkspaceLoad::Unreadable;
+            if (winFiles::state(path_) != winFiles::State::Present) return WorkspaceLoad::Unreadable;
             // Another instance published its validated database first.
             loaded = std::make_unique<Session>();
             contents = AppData{};
@@ -644,9 +643,8 @@ wstring SqliteWorkspace::saveConflictCopy(const AppData& data) const {
 
 bool SqliteWorkspace::restoreBackup() {
     if (session_ || path_.empty()) return false;
-    std::error_code ec;
     if (!missingWithBackup_ && damagedCopy_.empty())
-        return !fs::exists(path_, ec) && !ec && legacy_.restoreBackup();
+        return winFiles::state(path_) == winFiles::State::Missing && legacy_.restoreBackup();
     // Do not swap an active database or apply a stale journal to a replacement.
     if (hasJournal(path_)) return false;
     for (int i = 1; i <= 3; ++i) {

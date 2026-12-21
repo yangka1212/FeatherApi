@@ -1637,7 +1637,7 @@ int main(int argc,char** argv) {
         [](EnvironmentSettings& env){return loadEnvironmentSettings(env,testDataPath);},
         [](const EnvironmentSettings&,const EnvironmentSettings& env){return saveEnvironmentSettings(env,testDataPath);},
         testTaskDialog,{},{},{}};
-    testMode=argc>1;SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    testMode=argc>1;uiDpi::initialize();
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     wchar_t executable[MAX_PATH]{};GetModuleFileNameW(nullptr,executable,MAX_PATH);
     auto testRoot=std::filesystem::path(executable).parent_path()/L"ui-sandbox";
@@ -1662,7 +1662,7 @@ int main(int argc,char** argv) {
         gServices.restoreBackup=[&]{return workspace.restoreBackup();};
         gServices.saveConflictCopy=[&](const AppData& data){return workspace.saveConflictCopy(data);};
     }
-    gInstance=GetModuleHandleW(nullptr);gDpi=GetDpiForSystem();
+    gInstance=GetModuleHandleW(nullptr);gDpi=uiDpi::system();
     WNDCLASSW find{};find.hInstance=gInstance;find.lpfnWndProc=responseFindPanelProc;find.lpszClassName=L"FeatherApiResponseFind";find.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&find);
     WNDCLASSW wc{};wc.hInstance=gInstance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"FeatherApiControllerTests";RegisterClassW(&wc);
     HWND window=CreateWindowW(wc.lpszClassName,L"FeatherApi tests",WS_OVERLAPPEDWINDOW,0,0,1280,820,nullptr,nullptr,gInstance,nullptr);

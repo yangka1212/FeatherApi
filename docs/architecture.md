@@ -10,7 +10,8 @@ FeatherApi 使用 C++17、Win32 和 WinHTTP。模块在编译时形成静态库�
 | `src/application` | OpenAPI / Swagger 文档映射、导入冲突处理、请求复制和 URL 参数同步 | `FeatherApplication` |
 | `src/infrastructure` | SQLite 工作区、JSON 迁移、布局与环境配置、备份恢复、WinHTTP、表单编码与文件读取 | `FeatherInfrastructure` |
 | `src/json` | JSON 解析、校验、格式化和序列化公共能力 | `FeatherJson` |
-| `src/platform` | Windows 头文件配置、UTF-8 转换、GUID 生成 | `FeatherPlatform` |
+| `src/platform` | Windows 头文件配置、UTF-8 转换、GUID 生成、文件与时钟兼容处理 | `FeatherPlatform`、`FeatherApi` |
+| `third_party/sqlite` | SQLite 官方合并源码与头文件 | `FeatherSQLite` |
 | `src/ui` | Win32 窗口、控件、事件、异步任务及界面状态 | `FeatherUi` |
 | `src/app` | 程序入口及生产依赖组装 | `FeatherApi` |
 | `tests` | 功能、增量保存、SQLite、流式上传和真实 Win32 控制器回归 | 五个离线测试 EXE，另有公网测试入口 |
@@ -44,6 +45,19 @@ flowchart TD
 
 UI 测试目前仍通过包含 `ui/main_window.cpp` 访问内部控制器，测试目标不再链接 `FeatherUi`，因此不会重复定义。依赖替换已改为 `MainWindowServices`，不再通过宏重命名生产函数。主窗口仍是单窗口控制器，内部保留原有状态与事件处理；本次重构没有把它改造成完整的 MVC 框架。
 
+## 单文件体积
+
+MSVC Release 构建优先减小代码体积，限制 SQLite 合并源码的自动内联，并在链接时移除未使用的函数和数据、合并相同的代码。C++ 保留原有内联级别。使用 MSVC 19.51 构建的未签名 x64 EXE 从 2,339,328 字节降至 1,704,448 字节。不同工具链的结果可能略有差异。
+
+工作区使用独立的文件连接，JSON 字段由 `FeatherJson` 解析。裁剪范围见 [SQLite 构建说明](../third_party/sqlite/README.md)。保留线程安全、事务、WAL、在线备份、触发器和完整性检查。升级 SQLite 时需同时跑 Debug 和 Release 回归，尤其要验证已有数据库的读写、冲突检测和备份恢复。
+
+## Windows 兼容性
+
+- 以 Windows 7 SP1 x64 为兼容目标，编译时设置 `WINVER` 和 `_WIN32_WINNT` 为 `0x0601`。MSVC 构建的 `FeatherWindowsImports` 测试检查最终 EXE 是否直接导入已知不兼容的函数和 DLL。导入检查无法覆盖所有运行时差异，发布前仍需在目标系统验证。
+- DPI 感知由清单优先声明。`ui/dpi.cpp` 动态查询新版 User32 接口，Windows 8.1 可通过 Shcore 查询显示器 DPI。旧系统使用系统 DPI、`GetDeviceCaps` 和 `AdjustWindowRectEx`，读取失败时按 96 DPI 处理。
+- 工作区文件检查和目录创建使用传统 Win32 接口，避免新版 MSVC 文件系统实现引入 `CreateFile2`。64 位 MSVC 静态运行库的精确时间查询通过 `msvc_clock.cpp` 按需解析，旧系统使用 `GetSystemTimeAsFileTime`。
+- WinHTTP 不支持自动代理时使用系统默认代理配置。不支持单独设置响应头超时时保留常规接收超时。HTTPS 仍由系统的 TLS 支持和证书配置决定。
+
 ## 后台保存与响应缓存（v3.4.0）
 
 - 普通保存和保存全部通过 `SaveJob` 复制待写行、目录变更和布局信息，在后台完成备份和事务。主线程只在提交成功后更新基线。继续输入或新到达的响应仍是草稿。关闭窗口或再次保存时会等待上一笔写入完成。
@@ -60,7 +74,7 @@ UI 测试目前仍通过包含 `ui/main_window.cpp` 访问内部控制器，测�
 
 ## 工作区保存与响应刷新（v3.2.0）
 
-- CMake 链接 Windows SDK 的 `winsqlite3.lib`，程序运行时使用系统 `winsqlite3.dll`。主库为 `data.db`，以 `PRAGMA user_version` 标记格式。遇到不支持的格式或读取错误时停用编辑和保存。
+- 当前构建将 [SQLite 源码](../third_party/sqlite/README.md) 静态链接到程序与数据库测试中。主库为 `data.db`，以 `PRAGMA user_version` 标记格式。遇到不支持的格式或读取错误时停用编辑和保存。
 - 首次迁移沿用 `WorkspaceStore` 的 JSON 读取、损坏保护和环境迁移逻辑。先在同目录临时库写入并重读、比对内容，再持旧工作区锁复核原文件版本，发布时禁止替换已存在的主库。已有数据库的后续启动不会读取旧 JSON。检测到孤立备份或事务日志时阻止自动建库。
 - `catalog` 记录节点类型、ID、父节点和显示顺序。每个请求、用例的字段分别保存在 `requests` 和 `cases` 的单条 JSON 记录中，大响应使用独立 BLOB 列。当前启动仍会读入所有记录。编辑后由 `planSave` 按目标 ID 计算差异，跳过其他草稿。只有结构发生变化时才生成目录变更。提交后 `acceptSave` 更新相应基线，失败时恢复暂存的用例并保留编辑器草稿。
 - 每次写入使用 `BEGIN IMMEDIATE`、目录版本和逐条记录版本校验。不同窗口修改不同记录可独立提交，同一记录冲突时整笔回滚。目录结构被其他窗口改动时需要重开。无修改保存只检查库版本和目录版本。每次打开工作区后首次写入前制作快照，在事务内写入并核对记录后轮转备份，最后提交。默认 DELETE 日志模式在持有写入保留锁、尚未改页时复制主文件，其他日志模式使用 SQLite 在线备份 API。
@@ -80,7 +94,7 @@ UI 测试目前仍通过包含 `ui/main_window.cpp` 访问内部控制器，测�
 
 ## 开发命令
 
-要求提供 WinSQLite 的 Windows 10/11、Visual Studio C++ x64 工具和包含 `winsqlite/winsqlite3.h` 的 Windows SDK，以及 CMake 3.20+、Ninja。推荐安装 Visual Studio 的 C++ CMake 工具组件。脚本通过 `vswhere` 发现安装位置。
+构建需要 Visual Studio C/C++ x64 工具、Windows SDK、CMake 3.20+ 和 Ninja。仓库包含 SQLite 源码，构建时无需联网下载。推荐安装 Visual Studio 的 C++ CMake 工具组件。脚本通过 `vswhere` 发现安装位置。
 
 在项目根目录运行：
 

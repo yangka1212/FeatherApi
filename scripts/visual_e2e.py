@@ -33,7 +33,7 @@ import zlib
 from real_e2e import (
     E2EFailure, IDC_RESPONSE_FIND, IDC_RESPONSE_FIND_CLOSE,
     Win32Window, force_stop, launch, require, require_isolated_workspace,
-    seed_data, stop, wait_http,
+    seed_data, stop, use_per_monitor_dpi, wait_http,
 )
 
 
@@ -140,8 +140,6 @@ class Native:
         u.GetClientRect.restype = wintypes.BOOL
         u.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(Point)]
         u.ClientToScreen.restype = wintypes.BOOL
-        u.GetDpiForWindow.argtypes = [wintypes.HWND]
-        u.GetDpiForWindow.restype = wintypes.UINT
         u.GetForegroundWindow.argtypes = []
         u.GetForegroundWindow.restype = wintypes.HWND
         u.SetForegroundWindow.argtypes = [wintypes.HWND]
@@ -516,7 +514,7 @@ def selected_tab_underline(native: Native, window: Win32Window,
     # process to the production process without remote memory allocation.
     # These tabs have a fixed 68-DIP item width in the production layout.
     bounds = native.window_rect(hwnd)
-    dpi = native.user32.GetDpiForWindow(window.hwnd)
+    dpi = window.dpi()
     point = (bounds.left + dpi_scale(dpi, 68 * expected_index + 34),
              bounds.bottom - 1)
     color_near(shot.pixel(*point), (37, 99, 235), f"{label} 选中下划线")
@@ -565,7 +563,7 @@ def check_loaded_ui(native: Native, window: Win32Window, shot: Screenshot,
         require(not window.text(IDC_SUMMARY), "未请求时不应显示响应占位文案")
     above(rects["response_tabs"], rects["response_body"], "响应标签/正文")
     require(window.text(IDC_METHOD) == "GET", "预置真实请求的 GET 方法未显示")
-    dpi = native.user32.GetDpiForWindow(window.hwnd)
+    dpi = window.dpi()
     color_near(shot.pixel(client.left + dpi_scale(dpi, 3),
                           client.top + dpi_scale(dpi, 100)),
                (247, 248, 250), "侧栏背景")
@@ -636,7 +634,7 @@ def check_empty_ui(native: Native, window: Win32Window, shot: Screenshot,
     require(not native.user32.IsWindowVisible(window.control(IDC_URL)),
             "无接口时 URL 编辑器仍可见")
     require(window.text(IDC_EMPTY_TITLE) == "还没有打开接口", "空状态标题文案异常")
-    dpi = native.user32.GetDpiForWindow(window.hwnd)
+    dpi = window.dpi()
     color_near(shot.pixel(cta.left + dpi_scale(dpi, 12),
                           (cta.top + cta.bottom) // 2),
                (37, 99, 235), "空状态主按钮品牌蓝")
@@ -649,7 +647,7 @@ def check_empty_ui(native: Native, window: Win32Window, shot: Screenshot,
 def click_section_tab(native: Native, window: Win32Window,
                       control_id: int, index: int) -> None:
     """Use real native tab mouse messages (no program state injection)."""
-    dpi = native.user32.GetDpiForWindow(window.hwnd)
+    dpi = window.dpi()
     x, y = dpi_scale(dpi, 68 * index + 34), dpi_scale(dpi, 15)
     position = (y << 16) | x
     hwnd = window.control(control_id)
@@ -731,36 +729,13 @@ def capture_named(native: Native, window: Win32Window, output: Path,
                                     force_print=True)
     report["screenshots"].append({"path": str(file), "method": shot.method})
     print(f"SCREENSHOT {file} ({shot.method}, {shot.rect.width}x{shot.rect.height}, "
-          f"actual DPI={native.user32.GetDpiForWindow(window.hwnd)})", flush=True)
+          f"actual DPI={window.dpi()})", flush=True)
     product_dialogs = [item for item in visible_occluders
                        if item["pid"] == window.pid or error_title(item)]
     require(not product_dialogs,
             "正式 FeatherApi.exe 出现应用错误或异常顶层窗口："
             + json.dumps(product_dialogs, ensure_ascii=False))
     return shot
-
-
-def use_per_monitor_dpi() -> None:
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    try:
-        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
-        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
-        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
-            return
-    except AttributeError:
-        pass
-    try:
-        shcore = ctypes.WinDLL("shcore", use_last_error=True)
-        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
-        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
-        if shcore.SetProcessDpiAwareness(2) == 0:
-            return
-    except (OSError, AttributeError):
-        pass
-    user32.SetProcessDPIAware.argtypes = []
-    user32.SetProcessDPIAware.restype = wintypes.BOOL
-    require(bool(user32.SetProcessDPIAware()),
-            "测试进程无法启用 DPI 感知，屏幕物理像素坐标不可靠")
 
 
 def run(args: argparse.Namespace) -> None:
@@ -796,7 +771,7 @@ def run(args: argparse.Namespace) -> None:
             # Use the monitor's actual DPI after moving. The first placement
             # uses the current DPI only as a size estimate; WM_DPICHANGED is
             # emitted by Windows itself if this is a different-DPI monitor.
-            dpi = native.user32.GetDpiForWindow(window.hwnd)
+            dpi = window.dpi()
             target_width = min(work.width, dpi_scale(dpi, 1280))
             target_height = min(work.height, dpi_scale(dpi, 820))
             if work.width < dpi_scale(dpi, 980) or work.height < dpi_scale(dpi, 640):
@@ -804,7 +779,7 @@ def run(args: argparse.Namespace) -> None:
                                            "status": "skipped: work area below application minimum"})
                 continue
             native.place(window.hwnd, work, target_width, target_height)
-            actual_dpi = native.user32.GetDpiForWindow(window.hwnd)
+            actual_dpi = window.dpi()
             if actual_dpi != dpi:
                 target_width = min(work.width, dpi_scale(actual_dpi, 1280))
                 target_height = min(work.height, dpi_scale(actual_dpi, 820))
@@ -813,7 +788,7 @@ def run(args: argparse.Namespace) -> None:
             check_loaded_ui(native, window, shot, report, f"monitor-{index}-overview")
             report["monitors"].append({"index": index, "primary": monitor["primary"],
                                        "work": work.as_list(),
-                                       "actual_get_dpi_for_window": native.user32.GetDpiForWindow(window.hwnd),
+                                       "actual_get_dpi_for_window": window.dpi(),
                                        "status": "passed"})
             print(f"PASS 显示器 {index} 实际 DPI {actual_dpi}：主界面布局及像素", flush=True)
             if index == 1:
@@ -835,7 +810,7 @@ def run(args: argparse.Namespace) -> None:
             report["checks"].append("SKIP 真实 HTTP 响应样式（显式 --skip-live-response）")
         else:
             primary = monitors[0]["work"]
-            dpi = native.user32.GetDpiForWindow(window.hwnd)
+            dpi = window.dpi()
             native.place(window.hwnd, primary,
                          min(primary.width, dpi_scale(dpi, 1280)),
                          min(primary.height, dpi_scale(dpi, 820)))
@@ -874,7 +849,7 @@ def run(args: argparse.Namespace) -> None:
         process, window = launch(args.exe.resolve(), empty_path, args.startup_timeout)
         report["empty_exe_pid"] = process.pid
         primary = monitors[0]["work"]
-        dpi = native.user32.GetDpiForWindow(window.hwnd)
+        dpi = window.dpi()
         native.place(window.hwnd, primary, min(primary.width, dpi_scale(dpi, 1280)),
                      min(primary.height, dpi_scale(dpi, 820)))
         shot = capture_named(native, window, output, "empty-state", report)

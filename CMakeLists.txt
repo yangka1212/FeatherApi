@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(FeatherApi LANGUAGES CXX)
+project(FeatherApi LANGUAGES C CXX)
 
 if(NOT WIN32)
   message(FATAL_ERROR "FeatherApi requires Windows and the Windows SDK.")
@@ -15,11 +15,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 if(MSVC)
   set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+  # Prefer size and let the linker discard unused data alongside unused code.
+  add_compile_options("$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:/Os;/Gw;/Zc:inline>")
+  add_link_options("$<$<CONFIG:Release>:/OPT:REF,ICF>")
+  # SQLite is the only C source. Limit automatic inlining in the amalgamation
+  # without affecting C++ templates or overriding a custom inlining level.
+  string(REPLACE "/Ob2" "/Ob1" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
 endif()
 
 add_library(FeatherBuildOptions INTERFACE)
 target_include_directories(FeatherBuildOptions INTERFACE "${PROJECT_SOURCE_DIR}/src")
-target_compile_definitions(FeatherBuildOptions INTERFACE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(FeatherBuildOptions INTERFACE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX
+  WINVER=0x0601 _WIN32_WINNT=0x0601)
 if(MSVC)
   target_compile_options(FeatherBuildOptions INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/WX;/permissive-;/Gy>")
 endif()
@@ -28,7 +35,7 @@ endif()
 add_library(FeatherDomain STATIC src/domain/interaction_state.cpp src/domain/save_delta.cpp)
 target_link_libraries(FeatherDomain PUBLIC FeatherBuildOptions)
 
-add_library(FeatherPlatform STATIC src/platform/encoding.cpp src/platform/identity.cpp)
+add_library(FeatherPlatform STATIC src/platform/encoding.cpp src/platform/identity.cpp src/platform/files.cpp)
 target_link_libraries(FeatherPlatform PUBLIC FeatherBuildOptions PRIVATE ole32)
 
 add_library(FeatherJson STATIC src/json/json.cpp)
@@ -38,22 +45,44 @@ add_library(FeatherApplication STATIC src/application/openapi_import.cpp src/app
   src/application/url_query.cpp)
 target_link_libraries(FeatherApplication PUBLIC FeatherDomain PRIVATE FeatherJson FeatherPlatform)
 
+add_library(FeatherSQLite STATIC third_party/sqlite/sqlite3.c)
+target_include_directories(FeatherSQLite PUBLIC third_party/sqlite)
+# Workspace SQL stores JSON as text parsed by FeatherJson. Connections use
+# private caches and file-backed databases, including WAL and online backups.
+target_compile_definitions(FeatherSQLite PRIVATE WINVER=0x0601 _WIN32_WINNT=0x0601
+  SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION
+  SQLITE_OMIT_JSON SQLITE_OMIT_SHARED_CACHE SQLITE_OMIT_DESERIALIZE
+  SQLITE_OMIT_DECLTYPE SQLITE_OMIT_PROGRESS_CALLBACK SQLITE_OMIT_TRACE
+  SQLITE_OMIT_COMPILEOPTION_DIAGS SQLITE_OMIT_DEPRECATED)
+if(MSVC)
+  target_compile_options(FeatherSQLite PRIVATE /utf-8 "$<$<CONFIG:Release>:/Gy>")
+endif()
+
 add_library(FeatherInfrastructure STATIC src/infrastructure/storage.cpp src/infrastructure/sqlite_workspace.cpp
   src/infrastructure/http_client.cpp)
-target_link_libraries(FeatherInfrastructure PUBLIC FeatherDomain PRIVATE FeatherJson FeatherPlatform winhttp winsqlite3 shell32 ole32)
+target_link_libraries(FeatherInfrastructure PUBLIC FeatherDomain PRIVATE FeatherJson FeatherPlatform winhttp FeatherSQLite shell32 ole32)
 
-set(FEATHER_UI_COMPONENTS src/ui/environment_page.cpp src/ui/editor/code_editor.cpp src/ui/sidebar_tree.cpp
+set(FEATHER_UI_COMPONENTS src/ui/dpi.cpp src/ui/environment_page.cpp src/ui/editor/code_editor.cpp src/ui/sidebar_tree.cpp
   src/ui/response/response_search.cpp src/ui/openapi_download.cpp)
 add_library(FeatherUi STATIC src/ui/main_window.cpp ${FEATHER_UI_COMPONENTS})
 target_include_directories(FeatherUi PRIVATE "${PROJECT_SOURCE_DIR}")
 target_link_libraries(FeatherUi PUBLIC FeatherBuildOptions PRIVATE
   FeatherApplication FeatherInfrastructure FeatherJson FeatherPlatform comctl32 comdlg32 shlwapi)
 
+set_property(SOURCE resources.rc APPEND PROPERTY OBJECT_DEPENDS "${PROJECT_SOURCE_DIR}/FeatherApi.ico")
 add_executable(FeatherApi WIN32 src/app/main.cpp resources.rc app.manifest)
 target_link_libraries(FeatherApi PRIVATE FeatherUi FeatherInfrastructure)
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  target_sources(FeatherApi PRIVATE src/platform/msvc_clock.cpp)
+endif()
 install(TARGETS FeatherApi RUNTIME DESTINATION . COMPONENT Runtime)
 
 if(BUILD_TESTING)
+  if(MSVC)
+    add_test(NAME FeatherWindowsImports COMMAND "${CMAKE_COMMAND}"
+      "-DLINKER=${CMAKE_LINKER}" "-DEXE=$<TARGET_FILE:FeatherApi>"
+      -P "${PROJECT_SOURCE_DIR}/cmake/CheckWindowsImports.cmake")
+  endif()
   add_test(NAME FeatherArchitecture COMMAND "${CMAKE_COMMAND}"
     "-DSOURCE_ROOT=${PROJECT_SOURCE_DIR}" -P "${PROJECT_SOURCE_DIR}/cmake/CheckArchitecture.cmake")
   add_executable(FeatherApiSelfTests tests/self_tests.cpp)
@@ -64,7 +93,7 @@ if(BUILD_TESTING)
   target_link_libraries(FeatherSaveDeltaTests PRIVATE FeatherDomain)
   add_test(NAME FeatherSaveDeltaTests COMMAND FeatherSaveDeltaTests)
   add_executable(FeatherSqliteTests tests/sqlite_tests.cpp)
-  target_link_libraries(FeatherSqliteTests PRIVATE FeatherInfrastructure FeatherPlatform winsqlite3)
+  target_link_libraries(FeatherSqliteTests PRIVATE FeatherInfrastructure FeatherPlatform FeatherSQLite)
   add_test(NAME FeatherSqliteTests COMMAND FeatherSqliteTests)
 
   add_executable(FeatherApiHttpStreamTests tests/http_stream_tests.cpp)

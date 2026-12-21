@@ -3,6 +3,7 @@
 #include "domain/normalization.h"
 #include "json/detail/value.h"
 #include "platform/identity.h"
+#include "platform/files.h"
 #include "platform/encoding.h"
 #include "platform/windows.h"
 #include <shlobj.h>
@@ -191,18 +192,10 @@ ReadResult readBytes(const wstring& path, string& bytes) {
     return ReadResult::Ok;
 }
 
-bool ensureDirectory(const wstring& path) {
-    if (path.empty()) return false;
-    const auto parent = fs::path(path).parent_path();
-    std::error_code error;
-    if (!parent.empty()) fs::create_directories(parent, error);
-    return !error;
-}
-
 // Serialize version checks, backup rotation and replacement across FeatherApi
 // processes. CREATE_NEW never opens or removes a pre-existing unrelated file.
 FileHandle lockWorkspace(const wstring& path) {
-    if (!ensureDirectory(path)) return FileHandle(INVALID_HANDLE_VALUE);
+    if (!winFiles::ensureParentDirectory(path)) return FileHandle(INVALID_HANDLE_VALUE);
     return FileHandle(CreateFileW((path + L".lock").c_str(), GENERIC_WRITE | DELETE, 0, nullptr,
                                   CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
 }
@@ -545,7 +538,7 @@ static bool ensureMigrated(const AppData& data, const wstring& filePath) {
 }
 
 bool saveAppDataToPath(const AppData& data, const wstring& filePath) {
-    if (!ensureDirectory(filePath) || !ensureMigrated(data, filePath)) return false;
+    if (!winFiles::ensureParentDirectory(filePath) || !ensureMigrated(data, filePath)) return false;
     PendingFile pending(filePath);
     return writeWorkspace(pending.path, data) && pending.commit(filePath, true);
 }
@@ -608,7 +601,7 @@ bool WorkspaceStore::saveLayout(const AppData& data) {
     if (state_ != WorkspaceLoad::Loaded && state_ != WorkspaceLoad::Missing) return false;
     auto layout = layoutText(data);
     if (layout == previousLayout_) return true;
-    if (!ensureDirectory(path_) || !writeBytes(path_ + L".layout.json", layout, true)) return false;
+    if (!winFiles::ensureParentDirectory(path_) || !writeBytes(path_ + L".layout.json", layout, true)) return false;
     previousLayout_ = std::move(layout);
     return true;
 }

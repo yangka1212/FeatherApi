@@ -16,6 +16,27 @@ using std::string;
 using std::wstring;
 
 namespace {
+bool unsupportedOption(DWORD error) {
+    return error == ERROR_INVALID_PARAMETER || error == ERROR_NOT_SUPPORTED ||
+           error == ERROR_WINHTTP_INVALID_OPTION;
+}
+
+HINTERNET openSession() {
+    auto session = WinHttpOpen(L"", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                               WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    // Automatic proxy discovery is available starting with Windows 8.1.
+    if (!session && unsupportedOption(GetLastError()))
+        return WinHttpOpen(L"", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    return session;
+}
+
+bool setResponseTimeout(HINTERNET request, DWORD timeout) {
+    // WinHttpSetTimeouts already configured the receive timeout on older hosts.
+    return WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &timeout, sizeof(timeout))
+        || unsupportedOption(GetLastError());
+}
+
 string trimAscii(string value) {
     while(!value.empty()&&std::isspace((unsigned char)value.front()))value.erase(value.begin());
     while(!value.empty()&&std::isspace((unsigned char)value.back()))value.pop_back();return value;
@@ -377,8 +398,7 @@ HttpResult executeHttp(const RequestSnapshot& input, std::atomic<bool>& cancel,
 
     // A WinHTTP session owns its automatic cookie cache. Keep it local to this
     // request and its redirects instead of sharing cookies between tabs.
-    HINTERNET session=WinHttpOpen(L"",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                                  WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
+    HINTERNET session=openSession();
     HINTERNET connection=session?WinHttpConnect(session,host,parts.nPort,0):nullptr;
     HINTERNET request=connection?WinHttpOpenRequest(connection,toWide(input.method).c_str(),object.c_str(),nullptr,
         WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,parts.nScheme==INTERNET_SCHEME_HTTPS?WINHTTP_FLAG_SECURE:0):nullptr;
@@ -387,7 +407,7 @@ HttpResult executeHttp(const RequestSnapshot& input, std::atomic<bool>& cancel,
     DWORD code = ERROR_SUCCESS;
     if (!request ||
         !WinHttpSetTimeouts(request, timeouts.resolveMs, timeouts.connectMs, timeouts.sendMs, timeouts.receiveMs) ||
-        !WinHttpSetOption(request, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, &headerTimeout, sizeof(headerTimeout)) ||
+        !setResponseTimeout(request, headerTimeout) ||
         !WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy)) ||
         (!headers.empty() && !WinHttpAddRequestHeaders(request, headers.c_str(), DWORD(-1), WINHTTP_ADDREQ_FLAG_ADD))) {
         code = GetLastError();
