@@ -144,21 +144,27 @@ DWORD CALLBACK readPlainBody(DWORD_PTR cookie, LPBYTE buffer, LONG count, LONG* 
 }
 
 bool loadPlainText(HWND h, const wchar_t* value) {
-    // Explicit plain-text streaming keeps Raw RTF headers literal and loads
-    // existing bodies without truncating them to the interactive input limit.
-    size_t length = wcslen(value);
+    const size_t length = wcslen(value);
     const LRESULT limit = SendMessageW(h, EM_GETLIMITTEXT, 0, 0);
     if (length > (size_t)limit) SendMessageW(h, EM_EXLIMITTEXT, 0, (LPARAM)length);
-    PlainBodyStream source{(const char*)value, length * sizeof(wchar_t)};
-    EDITSTREAM stream{};
-    stream.dwCookie = (DWORD_PTR)&source;
-    stream.pfnCallback = readPlainBody;
-    SendMessageW(h, EM_STREAMIN, SF_TEXT | SF_UNICODE, (LPARAM)&stream);
+    // Streaming a long paragraph forces repeated layout as chunks arrive.
+    // Use one UTF-16 replacement, except for prefixes Rich Edit may parse as RTF.
+    SETTEXTEX options{ST_DEFAULT, 1200};
+    const bool rtf = wcsncmp(value, L"{\\rtf", 5) == 0 || wcsncmp(value, L"{urtf", 5) == 0;
+    bool loaded = !rtf && SendMessageW(h, EM_SETTEXTEX, (WPARAM)&options, (LPARAM)value) != 0;
+    if (!loaded) {
+        PlainBodyStream source{(const char*)value, length * sizeof(wchar_t)};
+        EDITSTREAM stream{};
+        stream.dwCookie = (DWORD_PTR)&source;
+        stream.pfnCallback = readPlainBody;
+        SendMessageW(h, EM_STREAMIN, SF_TEXT | SF_UNICODE, (LPARAM)&stream);
+        loaded = stream.dwError == 0 && !source.remaining;
+    }
     if (length > (size_t)limit) SendMessageW(h, EM_EXLIMITTEXT, 0, limit);
     SendMessageW(h, EM_SETSEL, 0, 0);
     SendMessageW(h, EM_EMPTYUNDOBUFFER, 0, 0);
     SendMessageW(h, EM_SETMODIFY, FALSE, 0);
-    return stream.dwError == 0;
+    return loaded;
 }
 
 bool jsonValueSelection(const wstring& text, size_t hit, CHARRANGE& range) {

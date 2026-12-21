@@ -240,19 +240,29 @@ static void runEntryTableTests(ApiRequest* request) {
 
     const int savedHeight=gData.requestPanelHeight;
     const bool wasManual=gData.requestPanelHeightManual;
+    // The last synthetic DPI above leaves a 2560x1640 window. On a small
+    // desktop Windows can clip it when shown, changing the legal drag range.
+    SendMessageW(gWindow,WM_DPICHANGED,MAKEWPARAM(originalDpi,originalDpi),(LPARAM)&originalWindow);
     ShowWindow(gWindow,SW_SHOWNOACTIVATE);
+    RedrawWindow(gWindow,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);
     RECT windowClient{};GetClientRect(gWindow,&windowClient);
+    const int high=std::clamp(dip(windowClient.bottom)-350,200,310);
     const int x=px(gData.sidebarWidth+40);
     const int divider=REQUEST_EDITOR_TOP+editorPanelHeight(dip(windowClient.bottom));
     SendMessageW(gWindow,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(x,px(divider)));
     bool framesComplete=gResizePanels;
     for(int frame=0;frame<32;++frame){
-        int height=frame%2?185:310;
+        int height=frame%2?185:high;
         int y=px(REQUEST_EDITOR_TOP+height);
         SendMessageW(gWindow,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(x,y));
         RECT tabs=boundsInWindow(gResponseTabs),list=boundsInWindow(gKvList);
-        framesComplete=framesComplete&&tabs.top==px(REQUEST_EDITOR_TOP+height+4)&&list.bottom<=y
-            &&!GetUpdateRect(gResponseTabs,nullptr,FALSE)&&!GetUpdateRect(gKvList,nullptr,FALSE);
+        const bool tabsDirty=GetUpdateRect(gResponseTabs,nullptr,FALSE)!=FALSE;
+        const bool listDirty=GetUpdateRect(gKvList,nullptr,FALSE)!=FALSE;
+        const bool complete=tabs.top==px(REQUEST_EDITOR_TOP+height+4)&&list.bottom<=y&&!tabsDirty&&!listDirty;
+        if(!complete&&framesComplete)
+            std::cout<<"Splitter frame "<<frame<<" dpi="<<gDpi<<" height="<<height<<" client="<<windowClient.bottom
+                     <<" tabs="<<tabs.top<<" list="<<list.bottom<<" dirty="<<tabsDirty<<","<<listDirty<<"\n";
+        framesComplete=framesComplete&&complete;
     }
     SendMessageW(gWindow,WM_LBUTTONUP,0,MAKELPARAM(x,px(REQUEST_EDITOR_TOP+185)));
     check(framesComplete&&!gResizePanels&&gData.requestPanelHeight==185,
@@ -269,7 +279,6 @@ static void runEntryTableTests(ApiRequest* request) {
           "scrolling commits the current parameter edit and removes its overlay before moving rows");
 
     commitCellEditor(false);request->query=originalQuery;fillEntryList(gKvList,request->query);
-    SendMessageW(gWindow,WM_DPICHANGED,MAKEWPARAM(originalDpi,originalDpi),(LPARAM)&originalWindow);
     gFocusedEntryColumn=1;ListView_SetItemState(gKvList,-1,0,LVIS_SELECTED|LVIS_FOCUSED);updateDirtyStatus();
     check(RequestContent::from(*request)==originalContent,"parameter table checks restore the original request fixture");
 }
@@ -1025,6 +1034,11 @@ static LRESULT CALLBACK countBodyReads(HWND h, UINT message, WPARAM w, LPARAM l,
     return DefSubclassProc(h, message, w, l);
 }
 
+static LRESULT CALLBACK countBodyStreams(HWND h, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR data) {
+    if (message == EM_STREAMIN) ++*reinterpret_cast<int*>(data);
+    return DefSubclassProc(h, message, w, l);
+}
+
 static void testRequestSpinner() {
     const UINT originalDpi=gDpi;
     HDC screen=GetDC(gWindow),dc=CreateCompatibleDC(screen);
@@ -1153,7 +1167,15 @@ static void runBodyEditorTests(ApiRequest* request,ApiRequest* second) {
     check(textOf(gBody)==raw&&second->body==toUtf8(raw),"Raw payloads containing an RTF header stay literal text");
     openRequest(request);openRequest(second);
     check(textOf(gBody)==raw&&!SendMessageW(gBody,EM_CANUNDO,0,0),"switching tabs preserves raw body data and does not mix undo histories");
-    const wstring large(2*1024*1024+16,L'x');setText(gBody,large);updateBodyAppearance();
+    const wstring large(2*1024*1024+16,L'x');
+    int streams=0;
+    SetWindowSubclass(gBody,countBodyStreams,94,(DWORD_PTR)&streams);
+    const auto loadStart=GetTickCount64();
+    setText(gBody,large);updateBodyAppearance();
+    std::cout<<"2 MiB request load (ms): "<<GetTickCount64()-loadStart<<"\n";
+    RemoveWindowSubclass(gBody,countBodyStreams,94);
+    check(!streams&&!SendMessageW(gBody,EM_CANUNDO,0,0)&&!SendMessageW(gBody,EM_GETMODIFY,0,0),
+          "large plain requests load without incremental streaming or undo history");
     check(textOf(gBody)==large&&SendMessageW(gBody,EM_GETLIMITTEXT,0,0)==2*1024*1024,
           "loading an existing large body preserves all text and restores the interactive input limit");
     int reads = 0;
