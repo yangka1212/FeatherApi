@@ -18,9 +18,11 @@ if(MSVC)
   # Prefer size and let the linker discard unused data alongside unused code.
   add_compile_options("$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:C,CXX>>:/Os;/Gw;/Zc:inline>")
   add_link_options("$<$<CONFIG:Release>:/OPT:REF,ICF>")
-  # SQLite is the only C source. Limit automatic inlining in the amalgamation
-  # without affecting C++ templates or overriding a custom inlining level.
+  # Limit automatic inlining without overriding a custom inlining level.
+  # The application uses exceptions but no dynamic_cast or typeid.
   string(REPLACE "/Ob2" "/Ob1" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+  string(REPLACE "/Ob2" "/Ob1" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+  add_compile_options("$<$<AND:$<CONFIG:Release>,$<COMPILE_LANGUAGE:CXX>>:/GR->")
 endif()
 
 add_library(FeatherBuildOptions INTERFACE)
@@ -47,13 +49,13 @@ target_link_libraries(FeatherApplication PUBLIC FeatherDomain PRIVATE FeatherJso
 
 add_library(FeatherSQLite STATIC third_party/sqlite/sqlite3.c)
 target_include_directories(FeatherSQLite PUBLIC third_party/sqlite)
-# Workspace SQL stores JSON as text parsed by FeatherJson. Connections use
-# private caches and file-backed databases, including WAL and online backups.
+# Regenerate the parser and keyword tables with the same options when changing
+# this list. See third_party/sqlite/README.md for the offline build procedure.
+set(sqlite_options_file "${CMAKE_CURRENT_SOURCE_DIR}/third_party/sqlite/options.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${sqlite_options_file}")
+file(STRINGS "${sqlite_options_file}" sqlite_options)
 target_compile_definitions(FeatherSQLite PRIVATE WINVER=0x0601 _WIN32_WINNT=0x0601
-  SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION
-  SQLITE_OMIT_JSON SQLITE_OMIT_SHARED_CACHE SQLITE_OMIT_DESERIALIZE
-  SQLITE_OMIT_DECLTYPE SQLITE_OMIT_PROGRESS_CALLBACK SQLITE_OMIT_TRACE
-  SQLITE_OMIT_COMPILEOPTION_DIAGS SQLITE_OMIT_DEPRECATED)
+  ${sqlite_options})
 if(MSVC)
   target_compile_options(FeatherSQLite PRIVATE /utf-8 "$<$<CONFIG:Release>:/Gy>")
 endif()

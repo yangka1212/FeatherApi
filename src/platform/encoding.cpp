@@ -14,7 +14,7 @@ wstring toWide(const string& value) {
     return result;
 }
 
-string toUtf8(const wstring& value) {
+string toUtf8(std::wstring_view value) {
     if (value.empty()) return {};
     int count = WideCharToMultiByte(CP_UTF8, 0, value.data(), (int)value.size(), nullptr, 0, nullptr, nullptr);
     string result((size_t)count, '\0');

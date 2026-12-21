@@ -5,7 +5,6 @@
 
 #include <chrono>
 #include <cctype>
-#include <sstream>
 #include <algorithm>
 #include <filesystem>
 #include <memory>
@@ -123,13 +122,19 @@ wstring decodeBody(const string& bytes,const std::vector<KeyValueEntry>& headers
 }
 
 std::vector<KeyValueEntry> parseHeaders(const wstring& raw) {
-    std::vector<KeyValueEntry> result;std::wistringstream input(raw);wstring line;
-    std::getline(input,line);
-    while(std::getline(input,line)) {
-        if(!line.empty()&&line.back()==L'\r')line.pop_back();
-        auto colon=line.find(L':');if(colon==wstring::npos)continue;
-        auto value=line.substr(colon+1);while(!value.empty()&&value.front()==L' ')value.erase(value.begin());
-        result.push_back({true,toUtf8(line.substr(0,colon)),toUtf8(value)});
+    std::vector<KeyValueEntry> result;
+    // Skip the HTTP status line. Split only on the first colon in each header.
+    auto end = raw.find(L'\n');
+    while (end != wstring::npos) {
+        const auto start = end + 1;
+        end = raw.find(L'\n', start);
+        std::wstring_view line(raw.data() + start, (end == wstring::npos ? raw.size() : end) - start);
+        if (!line.empty() && line.back() == L'\r') line.remove_suffix(1);
+        const auto colon = line.find(L':');
+        if (colon == wstring::npos) continue;
+        auto value = line.substr(colon + 1);
+        while (!value.empty() && value.front() == L' ') value.remove_prefix(1);
+        result.push_back({true, toUtf8(line.substr(0, colon)), toUtf8(value)});
     }
     return result;
 }

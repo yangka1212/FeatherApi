@@ -11,7 +11,7 @@ FeatherApi 使用 C++17、Win32 和 WinHTTP。模块在编译时形成静态库�
 | `src/infrastructure` | SQLite 工作区、JSON 迁移、布局与环境配置、备份恢复、WinHTTP、表单编码与文件读取 | `FeatherInfrastructure` |
 | `src/json` | JSON 解析、校验、格式化和序列化公共能力 | `FeatherJson` |
 | `src/platform` | Windows 头文件配置、UTF-8 转换、GUID 生成、文件与时钟兼容处理 | `FeatherPlatform`、`FeatherApi` |
-| `third_party/sqlite` | SQLite 官方合并源码与头文件 | `FeatherSQLite` |
+| `third_party/sqlite` | 从 SQLite 官方源码按工作区配置生成的合并源码与头文件 | `FeatherSQLite` |
 | `src/ui` | Win32 窗口、控件、事件、异步任务及界面状态 | `FeatherUi` |
 | `src/app` | 程序入口及生产依赖组装 | `FeatherApi` |
 | `tests` | 功能、增量保存、SQLite、流式上传和真实 Win32 控制器回归 | 五个离线测试 EXE，另有公网测试入口 |
@@ -47,7 +47,11 @@ UI 测试目前仍通过包含 `ui/main_window.cpp` 访问内部控制器，测�
 
 ## 单文件体积
 
-MSVC Release 构建优先减小代码体积，限制 SQLite 合并源码的自动内联，并在链接时移除未使用的函数和数据、合并相同的代码。C++ 保留原有内联级别。使用 MSVC 19.51 构建的未签名 x64 EXE 从 2,339,328 字节降至 1,704,448 字节。不同工具链的结果可能略有差异。
+MSVC Release 构建限制 C 和 C++ 自动内联，链接时移除未使用的函数和数据、合并相同的代码。C++ 保留异常处理，关闭当前未用的运行时类型信息。以后若引入 `dynamic_cast` 或 `typeid`，需要重新检查 `/GR-`。
+
+JSON 输出共用字符串和文件两种写入方式。临时文件用 32 KiB 缓冲区合并小块写入，大段响应分块直接写入，成功关闭后才替换目标。HTTP 响应头按行解析，布局数值由 `std::from_chars` 读取，备份恢复前使用 Win32 分块比较文件。这样避免将通用流和区域设置相关代码静态链接到主程序。
+
+使用 MSVC 19.51 构建时，未签名 x64 EXE 从 v3.5.0 的 1,585,152 字节减至精简 SQLite 后的 1,516,032 字节，再经上述 C++ 和文件读写优化减至 1,317,376 字节。不同工具链的结果可能略有差异。
 
 工作区使用独立的文件连接，JSON 字段由 `FeatherJson` 解析。裁剪范围见 [SQLite 构建说明](../third_party/sqlite/README.md)。保留线程安全、事务、WAL、在线备份、触发器和完整性检查。升级 SQLite 时需同时跑 Debug 和 Release 回归，尤其要验证已有数据库的读写、冲突检测和备份恢复。
 
@@ -137,7 +141,7 @@ ctest --preset release
 
 - `FeatherArchitecture`：模块依赖边界。
 - `FeatherApiSelfTests` 覆盖数据往返、旧格式兼容、并发保存、备份轮转与恢复、布局独立保存、JSON、OpenAPI、请求复制、编辑状态、本地 HTTP、响应大小限制与取消。
-- `FeatherSaveDeltaTests` 验证草稿隔离与增量基线。`FeatherSqliteTests` 使用系统 SQLite 检查旧工作区迁移、事务回滚、锁冲突、备份恢复与版本保护。
+- `FeatherSaveDeltaTests` 验证草稿隔离与增量基线。`FeatherSqliteTests` 使用与主程序相同的静态 SQLite 检查旧工作区迁移、事务回滚、锁冲突、备份恢复、WAL 数据库与快照完整性及版本保护。
 - `FeatherApiHttpStreamTests` 使用回环服务检查 Multipart 的实际字节、大小限制、重定向、取消、超时、Cookie 隔离和响应格式。
 - `FeatherApiUiTests --test` 验证真实 Win32 控制器的保存失败、关闭确认、标签页、键盘导航、布局及响应正文刷新次数。测试使用 EXE 旁的独立 `ui-sandbox` 目录。
 - CTest 的 `Workspace_locked`、`Workspace_retry`、`Workspace_recover` 分别验证读取受阻后安全退出、解除占用后重试、确认恢复后遇到外部修改时保留草稿。

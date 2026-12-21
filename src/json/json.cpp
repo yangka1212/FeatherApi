@@ -1,16 +1,16 @@
 #include "json/json.h"
 #include "json/detail/value.h"
-#include <iomanip>
+#include "json/detail/writer.h"
 
 namespace feather::json_detail {
-void escape(std::ostream& out, const string& value) {
-    out.put('"');
+void escape(JsonWriter& out, const string& value) {
+    out << '"';
     size_t start = 0;
     for (size_t i = 0; i < value.size(); ++i) {
         const auto c = static_cast<unsigned char>(value[i]);
         if (c >= 0x20 && c != '"' && c != '\\') continue;
         // Pass long runs of ordinary UTF-8 bytes to the stream in one write.
-        if (i > start) out.write(value.data() + start, static_cast<std::streamsize>(i - start));
+        if (i > start) out << std::string_view(value.data() + start, i - start);
         switch (c) {
         case '"':  out << "\\\""; break;
         case '\\': out << "\\\\"; break;
@@ -19,16 +19,15 @@ void escape(std::ostream& out, const string& value) {
         case '\n': out << "\\n"; break;
         case '\r': out << "\\r"; break;
         case '\t': out << "\\t"; break;
-        default:   out << "\\u" << std::hex << std::setw(4) << std::setfill('0') << (int)c << std::dec;
+        default:   out << "\\u00" << "0123456789abcdef"[c >> 4] << "0123456789abcdef"[c & 15];
         }
         start = i + 1;
     }
-    if (start < value.size())
-        out.write(value.data() + start, static_cast<std::streamsize>(value.size() - start));
-    out.put('"');
+    if (start < value.size()) out << std::string_view(value).substr(start);
+    out << '"';
 }
 
-void writeJson(std::ostream& out,const Json& value,int indent=0) {
+void writeJson(JsonWriter& out,const Json& value,int indent=0) {
     if(std::holds_alternative<std::nullptr_t>(value.value)){out<<"null";return;}
     if(auto boolean=std::get_if<bool>(&value.value)){out<<(*boolean?"true":"false");return;}
     if(auto number=std::get_if<JsonNumber>(&value.value)){out<<number->token;return;}
@@ -36,7 +35,12 @@ void writeJson(std::ostream& out,const Json& value,int indent=0) {
     if(auto array=value.array()){out<<'[';for(size_t i=0;i<array->size();++i){if(i)out<<',';out<<'\n'<<string((size_t)indent+2,' ');writeJson(out,(*array)[i],indent+2);}if(!array->empty())out<<'\n'<<string((size_t)indent,' ');out<<']';return;}
     auto object=value.object();out<<'{';size_t index=0;for(const auto& entry:*object){if(index++)out<<',';out<<'\n'<<string((size_t)indent+2,' ');escape(out,entry.first);out<<": ";writeJson(out,entry.second,indent+2);}if(object&&!object->empty())out<<'\n'<<string((size_t)indent,' ');out<<'}';
 }
-string jsonText(const Json& value){std::ostringstream out;writeJson(out,value);return out.str();}
+string jsonText(const Json& value) {
+    string text;
+    JsonString out(text);
+    writeJson(out, value);
+    return text;
+}
 
 }
 
@@ -46,7 +50,7 @@ void appendNormalizedString(const string& value,size_t& position,string& result)
     result+='"';++position;
     auto appendCodePoint=[&](unsigned code){
         if(code=='"'){result+="\\\"";return;}if(code=='\\'){result+="\\\\";return;}
-        if(code<0x20){char escaped[7]{};snprintf(escaped,sizeof(escaped),"\\u%04X",code);result+=escaped;return;}
+        if(code<0x20){result+="\\u00";result+="0123456789ABCDEF"[code>>4];result+="0123456789ABCDEF"[code&15];return;}
         wstring wide;if(code<=0xFFFF)wide+=(wchar_t)code;else{code-=0x10000;wide+=(wchar_t)(0xD800+(code>>10));wide+=(wchar_t)(0xDC00+(code&0x3FF));}result+=toUtf8(wide);
     };
     auto hex=[](char c)->unsigned{return c>='0'&&c<='9'?(unsigned)(c-'0'):c>='a'&&c<='f'?(unsigned)(c-'a'+10):(unsigned)(c-'A'+10);};

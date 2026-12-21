@@ -5,6 +5,7 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -52,6 +53,15 @@ struct Connection {
     void exec(const char* sql) {
         if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
             throw std::runtime_error(sqlite3_errmsg(db));
+    }
+    bool integrityOk() const {
+        // An unknown PRAGMA can succeed without returning any rows.
+        int rows = 0;
+        const auto verify = [](void* count, int columns, char** values, char**) {
+            ++*static_cast<int*>(count);
+            return columns == 1 && values[0] && std::strcmp(values[0], "ok") == 0 ? 0 : 1;
+        };
+        return sqlite3_exec(db, "PRAGMA integrity_check", verify, &rows, nullptr) == SQLITE_OK && rows == 1;
     }
     ~Connection() { sqlite3_close(db); }
 };
@@ -304,6 +314,8 @@ void walBackup() {
     check(editor.save({true, {}, {}}) == WorkspaceSave::Saved && Client(json).folder().name == "new name",
           "commit a workspace change in WAL mode");
     fs::copy_file(tmp.root / "wal.db.bak.1", tmp.root / "snapshot.db");
+    check(writer.integrityOk() && Connection(tmp.root / "snapshot.db").integrityOk(),
+          "live WAL database and online backup pass integrity_check");
     check(Client(tmp.root / "snapshot.json").folder().name == "写入日志",
           "online backup includes the WAL commit but excludes the later edit");
 }

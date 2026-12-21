@@ -1,9 +1,28 @@
 # SQLite 3.55.0
 
-`sqlite3.c` and `sqlite3.h` are unmodified files from the [official amalgamation archive](https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip). SQLite is [in the public domain](https://www.sqlite.org/copyright.html).
+`sqlite3.c` and `sqlite3.h` are generated from the [official source tree](https://www.sqlite.org/2026/sqlite-src-3550000.zip) with [options.txt](options.txt). SQLite is [in the public domain](https://www.sqlite.org/copyright.html). Normal builds use the checked-in files offline.
 
-The archive's SHA3-256 digest is `d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214`.
+The source archive's SHA3-256 digest is `1f452f4ec87773effe57e6cb21a437383b90837d4ad68873de3cecca3c193f0f`.
 
-The `FeatherSQLite` target is private to the workspace and its tests. It retains thread safety, WAL, online backup, triggers and integrity checks. FeatherJson handles JSON text, and each file connection has its own cache. The build omits SQLite's JSON SQL functions, shared cache, database serialization, extension loading and unused metadata, diagnostic and callback APIs. See `CMakeLists.txt` for the exact definitions.
+The private workspace engine retains thread safety, WAL, online backup, triggers, constraints and integrity checks. FeatherJson handles JSON and the workspace binds whole BLOBs. Queries use explicit indexes and primary keys. The build omits unused SQL features including window functions, common table expressions, date functions, ANALYZE, REINDEX and EXPLAIN. Review the options before introducing new SQL, indexes or schema migrations.
 
-When updating SQLite, verify the new archive against the [published digest](https://www.sqlite.org/download.html), replace both files together and update this record. Review the [compile options](https://www.sqlite.org/compile.html) against the new amalgamation before running both Debug and Release suites. Some omission flags depend on generated parser tables. Recheck the options if the workspace starts using additional SQL features.
+## Regenerating the amalgamation
+
+Regenerate both files after changing SQLite or its [compile options](https://www.sqlite.org/compile.html). Lemon, the keyword generator and the C compiler must use the same omission flags. Verify the source archive against the [published digest](https://www.sqlite.org/download.html) and extract it under `build`. Run in an x64 VS developer PowerShell from the repository root with a fresh output directory. Adjust the path to Tcl 8.6 as needed, using a path without spaces.
+
+```powershell
+$opts = (Get-Content third_party/sqlite/options.txt | ForEach-Object { "-D$_" }) -join ' '
+$tcl = 'C:\Progra~1\Git\mingw64\bin\tclsh.exe'
+New-Item -ItemType Directory build/sqlite-gen -ErrorAction Stop | Out-Null
+Push-Location build/sqlite-gen
+try {
+    $src = '..\sqlite-src-3550000'
+    nmake /nologo /f "$src\Makefile.msc" "TOP=$src" "OPTS=$opts" "WITHOUT_JIMSH=1" "TCLSH_CMD=$tcl" "OPT_FEATURE_FLAGS=" "EXT_FEATURE_FLAGS=" "REQ_FEATURE_FLAGS=" sqlite3.c
+    if ($LASTEXITCODE -ne 0) { throw 'SQLite generation failed' }
+    Copy-Item sqlite3.c,sqlite3.h ../../third_party/sqlite/
+} finally {
+    Pop-Location
+}
+```
+
+Review the generated diff, update the version and digest above, then run both Debug and Release test suites. Check that workspaces round-trip between the previous release and the new build.

@@ -1,8 +1,26 @@
 #include "platform/files.h"
-#include "platform/windows.h"
+#include <cstring>
 #include <filesystem>
 
 namespace winFiles {
+bool sameContents(const std::wstring& first, const std::wstring& second) {
+    const auto open = [](const std::wstring& path) {
+        return FileHandle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                      OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    };
+    auto a = open(first), b = open(second);
+    if (!a || !b) return false;
+    char left[32768], right[32768];
+    DWORD n = 0, m = 0;
+    do {
+        if (!ReadFile(a.handle, left, sizeof left, &n, nullptr) ||
+            !ReadFile(b.handle, right, sizeof right, &m, nullptr) ||
+            n != m || std::memcmp(left, right, n)) return false;
+    } while (n);
+    return true;
+}
+
+
 // Use std::filesystem for path manipulation only. Recent static MSVC runtimes
 // can import CreateFile2 (Windows 8+) for filesystem status queries.
 State state(const std::wstring& path) {

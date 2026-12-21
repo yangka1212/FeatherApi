@@ -2,11 +2,10 @@
 
 #include "domain/normalization.h"
 #include "platform/encoding.h"
+#include <charconv>
 #include <cmath>
 #include <limits>
-#include <locale>
 #include <optional>
-#include <sstream>
 #include <unordered_map>
 #include <variant>
 #include <vector>
@@ -33,9 +32,12 @@ struct Json {
     bool boolean(bool fallback=true) const { auto p=std::get_if<bool>(&value); return p?*p:fallback; }
     int integer(int fallback) const {
         auto p=std::get_if<JsonNumber>(&value);if(!p)return fallback;
-        std::istringstream input(p->token);input.imbue(std::locale::classic());double parsed=0;
-        if(!(input>>parsed)||!std::isfinite(parsed)||parsed<std::numeric_limits<int>::min()||parsed>std::numeric_limits<int>::max())return fallback;
-        return (int)parsed;
+        double parsed = 0;
+        const auto end = p->token.data() + p->token.size();
+        const auto result = std::from_chars(p->token.data(), end, parsed);
+        if (result.ec != std::errc{} || result.ptr != end || !std::isfinite(parsed) ||
+            parsed < std::numeric_limits<int>::min() || parsed > std::numeric_limits<int>::max()) return fallback;
+        return static_cast<int>(parsed);
     }
     const Json* get(const char* key) const { auto o=object();if(!o)return nullptr;for(const auto& entry:*o)if(entry.first==key)return &entry.second;return nullptr; }
     const Json* getInsensitive(const char* key) const { auto o=object();if(!o)return nullptr;for(const auto& entry:*o)if(equalsIgnoreCase(entry.first,key))return &entry.second;return nullptr; }
@@ -163,6 +165,5 @@ private:
 };
 
 
-void escape(std::ostream& out, const string& value);
 string jsonText(const Json& value);
 }

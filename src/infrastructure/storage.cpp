@@ -2,16 +2,15 @@
 #include "infrastructure/storage_codec.h"
 #include "domain/normalization.h"
 #include "json/detail/value.h"
+#include "json/detail/writer.h"
 #include "platform/identity.h"
 #include "platform/files.h"
 #include "platform/encoding.h"
 #include "platform/windows.h"
 #include <shlobj.h>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <cstring>
-#include <sstream>
 #include <string_view>
 #include <unordered_set>
 
@@ -82,8 +81,8 @@ std::unique_ptr<ApiFolder> readFolder(const Json& json) {
     if(auto requests=json.getInsensitive("Requests");requests&&requests->array())for(const auto& request:*requests->array())f->requests.push_back(readRequest(request));return f;
 }
 
-void writeEntries(std::ostream& out,const std::vector<KeyValueEntry>& values){out<<'[';for(size_t i=0;i<values.size();++i){if(i)out<<',';out<<"{\"IsEnabled\":"<<(values[i].enabled?"true":"false")<<",\"Key\":";escape(out,values[i].key);out<<",\"Value\":";escape(out,values[i].value);out<<",\"Type\":";escape(out,values[i].type);out<<",\"Description\":";escape(out,values[i].description);out<<'}';}out<<']';}
-void writeCase(std::ostream& out, const ApiRequestCase& c, bool includeBody = true) {
+void writeEntries(JsonWriter& out,const std::vector<KeyValueEntry>& values){out<<'[';for(size_t i=0;i<values.size();++i){if(i)out<<',';out<<"{\"IsEnabled\":"<<(values[i].enabled?"true":"false")<<",\"Key\":";escape(out,values[i].key);out<<",\"Value\":";escape(out,values[i].value);out<<",\"Type\":";escape(out,values[i].type);out<<",\"Description\":";escape(out,values[i].description);out<<'}';}out<<']';}
+void writeCase(JsonWriter& out, const ApiRequestCase& c, bool includeBody = true) {
     out << "{\"Id\":"; escape(out, c.id);
     out << ",\"Name\":"; escape(out, c.name);
     out << ",\"Method\":"; escape(out, c.method);
@@ -97,7 +96,7 @@ void writeCase(std::ostream& out, const ApiRequestCase& c, bool includeBody = tr
     auto response = c.responseBody;
     if (includeBody) {
         if (!response.load()) {
-            out.setstate(std::ios::failbit);
+            out.fail();
             return;
         }
         out << ",\"ResponseRawBody\":"; escape(out, response.raw());
@@ -110,7 +109,7 @@ void writeCase(std::ostream& out, const ApiRequestCase& c, bool includeBody = tr
     out << ",\"ResponseHeaders\":"; writeEntries(out, c.responseHeaders);
     out << '}';
 }
-void writeRequest(std::ostream& out, const ApiRequest& r, bool includeCases = true) {
+void writeRequest(JsonWriter& out, const ApiRequest& r, bool includeCases = true) {
     out << "{\"Id\":"; escape(out, r.id);
     out << ",\"Name\":"; escape(out, r.name);
     out << ",\"Method\":"; escape(out, r.method);
@@ -130,7 +129,7 @@ void writeRequest(std::ostream& out, const ApiRequest& r, bool includeCases = tr
     }
     out << '}';
 }
-void writeFolder(std::ostream& out,const ApiFolder& f){out<<"{\"Id\":";escape(out,f.id);out<<",\"Name\":";escape(out,f.name);out<<",\"IsExpanded\":"<<(f.expanded?"true":"false")<<",\"Children\":[";for(size_t i=0;i<f.children.size();++i){if(i)out<<',';writeFolder(out,*f.children[i]);}out<<"],\"Requests\":[";for(size_t i=0;i<f.requests.size();++i){if(i)out<<',';writeRequest(out,*f.requests[i]);}out<<"]}";}
+void writeFolder(JsonWriter& out,const ApiFolder& f){out<<"{\"Id\":";escape(out,f.id);out<<",\"Name\":";escape(out,f.name);out<<",\"IsExpanded\":"<<(f.expanded?"true":"false")<<",\"Children\":[";for(size_t i=0;i<f.children.size();++i){if(i)out<<',';writeFolder(out,*f.children[i]);}out<<"],\"Requests\":[";for(size_t i=0;i<f.requests.size();++i){if(i)out<<',';writeRequest(out,*f.requests[i]);}out<<"]}";}
 
 }
 
@@ -152,20 +151,7 @@ static std::filesystem::path environmentFile(const wstring& workspace) {
 }
 
 namespace {
-namespace fs = std::filesystem;
-
-struct FileHandle {
-    HANDLE handle;
-    explicit FileHandle(HANDLE value) : handle(value) {}
-    FileHandle(const FileHandle&) = delete;
-    FileHandle& operator=(const FileHandle&) = delete;
-    void close() {
-        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-        handle = INVALID_HANDLE_VALUE;
-    }
-    ~FileHandle() { close(); }
-    explicit operator bool() const { return handle != INVALID_HANDLE_VALUE; }
-};
+using winFiles::FileHandle;
 
 enum class ReadResult { Ok, Missing, Error };
 
@@ -200,17 +186,57 @@ FileHandle lockWorkspace(const wstring& path) {
                                   CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr));
 }
 
-struct PendingFile {
+class PendingFile final : public JsonWriter {
+public:
     wstring path;
-    explicit PendingFile(const wstring& target) : path(target + L"." + toWide(newId()) + L".tmp") {}
-    ~PendingFile() { if (!path.empty()) DeleteFileW(path.c_str()); }
-    bool write(const string& bytes) const {
-        std::ofstream out(fs::path(path), std::ios::binary);
-        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        out.close();
-        return !!out;
+private:
+    FileHandle file_;
+    std::string buffer_;
+
+    bool writeBlock(std::string_view bytes) {
+        while (!bytes.empty()) {
+            const auto count = static_cast<DWORD>(std::min<size_t>(bytes.size(), 1024 * 1024));
+            DWORD written = 0;
+            if (!WriteFile(file_.handle, bytes.data(), count, &written, nullptr) || !written) return false;
+            bytes.remove_prefix(written);
+        }
+        return true;
+    }
+
+    bool append(std::string_view bytes) override {
+        // Batch small JSON tokens and pass large response bodies through directly.
+        constexpr size_t capacity = 32768;
+        if (bytes.size() > capacity - buffer_.size()) {
+            if (!writeBlock(buffer_)) return false;
+            buffer_.clear();
+            if (bytes.size() >= capacity) return writeBlock(bytes);
+        }
+        buffer_.append(bytes);
+        return true;
+    }
+public:
+    explicit PendingFile(const wstring& target)
+        : path(target + L"." + toWide(newId()) + L".tmp"),
+          file_(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)) {
+        if (!file_) {
+            path.clear();
+            fail();
+        }
+    }
+    ~PendingFile() {
+        file_.close();
+        if (!path.empty()) DeleteFileW(path.c_str());
+    }
+    bool finish() {
+        if (!good() || !writeBlock(buffer_) || !file_.close()) fail();
+        return good();
+    }
+    bool write(const string& bytes) {
+        *this << bytes;
+        return finish();
     }
     bool commit(const wstring& target, bool replace) {
+        if (!good() || file_ || path.empty()) return false;
         const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
         if (!MoveFileExW(path.c_str(), target.c_str(), flags)) return false;
         path.clear();
@@ -329,14 +355,13 @@ bool parseWorkspace(const string& source, AppData& data) {
     return true;
 }
 
-void writePanels(std::ostream& out, const AppData& data) {
-    out << "\"SidebarWidth\":" << data.sidebarWidth << ",\"RequestPanelHeight\":" << data.requestPanelHeight
+void writePanels(JsonWriter& out, const AppData& data) {
+    out << "\"SidebarWidth\":" << std::to_string(data.sidebarWidth) << ",\"RequestPanelHeight\":" << std::to_string(data.requestPanelHeight)
         << ",\"RequestPanelHeightManual\":" << (data.requestPanelHeightManual ? "true" : "false");
 }
 
-bool writeWorkspace(const wstring& path, const AppData& data) {
-    std::ofstream out(fs::path(path), std::ios::binary);
-    if (!out) return false;
+bool writeWorkspace(PendingFile& out, const AppData& data) {
+    if (!out.good()) return false;
     out << "{\"Settings\":{";
     writePanels(out, data);
     out << "},\"Folders\":[";
@@ -345,8 +370,7 @@ bool writeWorkspace(const wstring& path, const AppData& data) {
         writeFolder(out, *data.folders[i]);
     }
     out << "]}";
-    out.close();
-    return !!out;
+    return out.finish();
 }
 
 template<class Function>
@@ -358,7 +382,8 @@ void visitFolders(const std::vector<std::unique_ptr<ApiFolder>>& folders, const 
 }
 
 string layoutText(const AppData& data) {
-    std::ostringstream out;
+    string text;
+    JsonString out(text);
     out << '{';
     writePanels(out, data);
     out << ",\"FolderExpansion\":[";
@@ -371,7 +396,7 @@ string layoutText(const AppData& data) {
         out << ",\"Expanded\":" << (folder.expanded ? "true" : "false") << '}';
     });
     out << "]}";
-    return out.str();
+    return text;
 }
 
 void loadLayout(const wstring& path, AppData& data) {
@@ -410,14 +435,16 @@ bool backupPrevious(const wstring& path, const string& previous) {
 
 namespace workspace_codec {
 string requestText(const ApiRequest& request) {
-    std::ostringstream out;
+    string text;
+    JsonString out(text);
     writeRequest(out, request, false);
-    return out.str();
+    return text;
 }
 string caseText(const ApiRequestCase& item) {
-    std::ostringstream out;
+    string text;
+    JsonString out(text);
     writeCase(out, item, false);
-    return out.str();
+    return text;
 }
 // SQLite v1 stores the canonical fields produced above. Missing keys must
 // fail the read instead of silently supplying legacy defaults on every open.
@@ -491,9 +518,8 @@ bool saveEnvironmentSettings(const EnvironmentSettings& data, const wstring& wor
         if (disk.activeEnvironment != previous->activeEnvironment ||
             disk.environmentHosts != previous->environmentHosts) return false;
     }
-    PendingFile pending(path);
-    std::ofstream out(fs::path(pending.path), std::ios::binary);
-    if (!out) return false;
+    PendingFile out(path);
+    if (!out.good()) return false;
     out << "{\"ActiveEnvironment\":";
     escape(out, data.activeEnvironment);
     out << ",\"Environments\":[";
@@ -508,10 +534,9 @@ bool saveEnvironmentSettings(const EnvironmentSettings& data, const wstring& wor
         out << '}';
     }
     out << "]}";
-    out.close();
-    if (!out) return false;
-    return status == ReadResult::Missing ? pending.commit(path, false)
-        : pending.replaceUnchanged(path, bytes) == WorkspaceSave::Saved;
+    if (!out.finish()) return false;
+    return status == ReadResult::Missing ? out.commit(path, false)
+        : out.replaceUnchanged(path, bytes) == WorkspaceSave::Saved;
 }
 
 bool loadEnvironmentSettings(EnvironmentSettings& data, const wstring& workspace) {
@@ -540,7 +565,7 @@ static bool ensureMigrated(const AppData& data, const wstring& filePath) {
 bool saveAppDataToPath(const AppData& data, const wstring& filePath) {
     if (!winFiles::ensureParentDirectory(filePath) || !ensureMigrated(data, filePath)) return false;
     PendingFile pending(filePath);
-    return writeWorkspace(pending.path, data) && pending.commit(filePath, true);
+    return writeWorkspace(pending, data) && pending.commit(filePath, true);
 }
 
 WorkspaceLoad WorkspaceStore::load(AppData& data) {
@@ -618,7 +643,7 @@ WorkspaceSave WorkspaceStore::save(const AppData& data) {
     if (!ensureMigrated(data, path_)) return WorkspaceSave::Failed;
 
     PendingFile pending(path_);
-    if (!writeWorkspace(pending.path, data)) return WorkspaceSave::Failed;
+    if (!writeWorkspace(pending, data)) return WorkspaceSave::Failed;
     size_t nextRevision;
     bool changed;
     {
@@ -666,6 +691,6 @@ wstring WorkspaceStore::saveConflictCopy(const AppData& data) const {
     if (state_ != WorkspaceLoad::Loaded && state_ != WorkspaceLoad::Missing) return {};
     const auto copy = path_ + L".conflict-" + toWide(newId()) + L".json";
     PendingFile pending(copy);
-    if (!writeWorkspace(pending.path, data) || !pending.commit(copy, false)) return {};
+    if (!writeWorkspace(pending, data) || !pending.commit(copy, false)) return {};
     return copy;
 }

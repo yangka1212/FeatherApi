@@ -7,7 +7,6 @@
 #include <sqlite3.h>
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <climits>
 #include <unordered_map>
@@ -316,18 +315,6 @@ bool publishBackup(const wstring& path, const Temporary& pending) {
                          MOVEFILE_REPLACE_EXISTING) && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
     }
     return MoveFileExW(pending.path.c_str(), (base + L"1").c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
-}
-
-bool unchanged(const wstring& path, const wstring& copy) {
-    std::ifstream a(fs::path(path), std::ios::binary), b(fs::path(copy), std::ios::binary);
-    if (!a || !b) return false;
-    char left[32768], right[32768];
-    do {
-        a.read(left, sizeof left);
-        b.read(right, sizeof right);
-        if (a.gcount() != b.gcount() || !std::equal(left, left + a.gcount(), right)) return false;
-    } while (a && b);
-    return a.eof() && b.eof() && !a.bad() && !b.bad();
 }
 
 wstring databasePath(const wstring& legacy) {
@@ -659,7 +646,7 @@ bool SqliteWorkspace::restoreBackup() {
         }
         if (missingWithBackup_)
             return MoveFileExW(candidate.path.c_str(), path_.c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
-        if (!unchanged(path_, damagedCopy_)) return false;
+        if (!winFiles::sameContents(path_, damagedCopy_)) return false;
         return MoveFileExW(candidate.path.c_str(), path_.c_str(),
                            MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING) != FALSE;
     }

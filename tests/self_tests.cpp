@@ -6,6 +6,7 @@
 #include "infrastructure/http_client.h"
 #include "json/json.h"
 #include "platform/encoding.h"
+#include "platform/files.h"
 #include "platform/identity.h"
 #include "infrastructure/storage.h"
 #include <objbase.h>
@@ -29,6 +30,33 @@ void check(bool condition,const char* name) {
 std::string fileBytes(const std::filesystem::path& path) {
     std::ifstream input(path,std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(input),{});
+}
+
+void testStorageEncoding(const std::filesystem::path& root) {
+    const auto path = root / L"编码.json";
+    const auto copy = root / L"编码副本.json";
+    const auto id = newId();
+    check(id.size() == 32 && id.find_first_not_of("0123456789abcdef") == std::string::npos,
+          "IDs remain 32 lowercase hex digits");
+    AppData data;
+    auto folder = std::make_unique<ApiFolder>();
+    folder->id = id;
+    const std::string name = std::string(32768, 'a') + "\"\\\b\f\n\r\t" +
+        std::string("\0\x0b\x1f", 3) + std::string(1024 * 1024 + 1, 'b') + "中文";
+    folder->name = name;
+    data.folders.push_back(std::move(folder));
+    AppData loaded;
+    check(saveAppDataToPath(data, path.wstring()) &&
+          fileBytes(path).find(R"(\"\\\b\f\n\r\t\u0000\u000b\u001f)") != std::string::npos &&
+          loadAppDataFromPath(path.wstring(), loaded) && loaded.folders.size() == 1 &&
+          loaded.folders.front()->name == name, "JSON escapes and UTF-8 survive buffered and direct writes");
+    std::filesystem::copy_file(path, copy);
+    check(winFiles::sameContents(path.wstring(), copy.wstring()), "multi-block file comparison matches");
+    std::ofstream(copy, std::ios::binary | std::ios::app) << 'x';
+    check(!winFiles::sameContents(path.wstring(), copy.wstring()), "file comparison detects a trailing byte");
+    std::ofstream(path) << R"({"Settings":{"SidebarWidth":2.955e2,"RequestPanelHeight":1e999},"Folders":[]})";
+    check(loadAppDataFromPath(path.wstring(), loaded) && loaded.sidebarWidth == 295 &&
+          loaded.requestPanelHeight == 330, "panel dimensions truncate fractions and reject overflow");
 }
 
 void testResponseMatches() {
@@ -468,6 +496,7 @@ int main() {
     check(storageCasing.sidebarWidth==300&&storageCasing.folders[0]->requests[0]->bodyType=="None"&&!storageCasing.folders[0]->requests[0]->query[0].enabled,"storage property casing and blank body type normalize like WPF");
     auto emptyPath=tempRoot/L"empty.json";{std::ofstream empty(emptyPath,std::ios::binary);empty<<R"({"Folders":[]})";}
     AppData empty;check(loadAppDataFromPath(emptyPath.wstring(),empty)&&empty.folders.size()==1&&empty.folders[0]->name=="默认目录","storage normalizes empty catalogs");
+    testStorageEncoding(tempRoot);
     testWorkspaceWrites(tempRoot);
     testWorkspaceRecovery(tempRoot);
     testCompactResponses(tempRoot);
@@ -623,6 +652,7 @@ int main() {
           resolveEnvironmentUrl("http://old.test?q=1","https://qa.test")=="https://qa.test/?q=1"&&
           resolveEnvironmentUrl("https://old.test/path","")=="https://old.test/path","environment URL resolution retains path and query");
     LoopbackExchange loopback;
+    loopback.responseHeaders += "X-Endpoint:   https://example.test:8443/path\r\n";
     check(winsockReady&&loopback.start(),"HTTP loopback server starts");
     if(loopback.port!=0){
         RequestSnapshot live;live.method="POST";live.url=resolveEnvironmentUrl("https://old.invalid/echo#client","http://127.0.0.1:"+std::to_string(loopback.port));live.query={{true,"q","a b"}};live.bodyType="Raw";live.body="payload";live.headers={{true,"X-Request-Test","native"},{true,"X-Multi","one"},{true,"X-Multi","two"}};
@@ -641,6 +671,9 @@ int main() {
         check(loopback.request.find("Content-Type: text/plain; charset=utf-8")!=std::string::npos&&hasPayload,"HTTP sends Raw body like WPF");
         check(liveResult.rawBody==R"({"ok":true})"&&liveResult.prettyBody.find("\r\n")!=std::string::npos&&liveResult.durationMs>=0&&responseHeader,"HTTP reads status, headers, duration and Windows-formatted JSON body");
         check(orderedHeaders==std::vector<std::string>({"first","second"}),"HTTP preserves repeated response header order like WPF");
+        check(std::any_of(liveResult.headers.begin(), liveResult.headers.end(), [](const KeyValueEntry& header) {
+            return _stricmp(header.key.c_str(), "X-Endpoint") == 0 && header.value == "https://example.test:8443/path";
+        }), "HTTP keeps colons inside response header values");
         closesocket(loopback.listener);loopback.listener=INVALID_SOCKET;
     }
 

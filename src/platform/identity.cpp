@@ -1,16 +1,20 @@
 #include "platform/identity.h"
 #include "platform/windows.h"
 #include <objbase.h>
-#include <cstdio>
 
 using std::string;
 
 string newId() {
     GUID guid{};
     CoCreateGuid(&guid);
-    char text[33]{};
-    snprintf(text, sizeof(text), "%08x%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x",
-        guid.Data1, guid.Data2, guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
-        guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
+    string text;
+    text.reserve(32);
+    auto appendHex = [&](unsigned long value, int digits) {
+        while (digits) text += "0123456789abcdef"[(value >> (4 * --digits)) & 15];
+    };
+    appendHex(guid.Data1, 8);
+    appendHex(guid.Data2, 4);
+    appendHex(guid.Data3, 4);
+    for (auto byte : guid.Data4) appendHex(byte, 2);
     return text;
 }
