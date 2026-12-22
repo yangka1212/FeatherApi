@@ -21,10 +21,10 @@ std::unique_ptr<ApiRequest> cloneRequest(const ApiRequest& source) {
     auto result=std::make_unique<ApiRequest>();
     result->id=newId();result->name=source.name+" - 副本";result->method=source.method;result->url=source.url;
     result->query=source.query;result->headers=source.headers;result->bodyType=source.bodyType;result->body=source.body;result->formFields=source.formFields;
+    result->cases.reserve(source.cases.size());
     for(const auto& item:source.cases){
+        // Share the immutable response (or its versioned reader) until save.
         auto copy=std::make_unique<ApiRequestCase>(*item);
-        // An unsaved duplicate must survive deletion of the original row.
-        if(!copy->responseBody.load())return nullptr;
         copy->id=newId();
         result->cases.push_back(std::move(copy));
     }

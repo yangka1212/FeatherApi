@@ -95,7 +95,7 @@ if(BUILD_TESTING)
   target_link_libraries(FeatherSaveDeltaTests PRIVATE FeatherDomain)
   add_test(NAME FeatherSaveDeltaTests COMMAND FeatherSaveDeltaTests)
   add_executable(FeatherSqliteTests tests/sqlite_tests.cpp)
-  target_link_libraries(FeatherSqliteTests PRIVATE FeatherInfrastructure FeatherPlatform FeatherSQLite)
+  target_link_libraries(FeatherSqliteTests PRIVATE FeatherApplication FeatherInfrastructure FeatherPlatform FeatherSQLite)
   add_test(NAME FeatherSqliteTests COMMAND FeatherSqliteTests)
 
   add_executable(FeatherApiHttpStreamTests tests/http_stream_tests.cpp)

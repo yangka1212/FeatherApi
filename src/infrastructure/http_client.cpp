@@ -85,31 +85,35 @@ bool isJsonContentType(string contentType) {
     return subtype=="json"||(subtype.size()>5&&subtype.compare(subtype.size()-5,5,"+json")==0);
 }
 
-string windowsLineEndings(const string& value) {
-    string result;result.reserve(value.size()+value.size()/8);
-    for(size_t i=0;i<value.size();++i){if(value[i]=='\n'&&(i==0||value[i-1]!='\r'))result+='\r';result+=value[i];}
-    return result;
+// Chunked reads and normalized escapes can leave large spare capacities.
+// Avoid retaining them in tabs, but don't copy a response just for alignment.
+void releaseExcessCapacity(string& text) {
+    if (text.capacity() - text.size() >= 64 * 1024) text.shrink_to_fit();
 }
 
 void formatResponseBody(HttpResult& result, ResponseMode mode) {
     if (mode == ResponseMode::RawOnly || result.rawBody.empty()) return;
     if (result.rawBody.size() <= 2 * 1024 * 1024 && isJsonContentType(headerValue(result.headers, "Content-Type"))) {
-        auto formatted = windowsLineEndings(prettyJson(result.rawBody));
+        auto formatted = formatJsonResponse(result.rawBody);
         if (mode == ResponseMode::Full || formatted != result.rawBody) result.prettyBody = std::move(formatted);
     }
-    if (result.prettyBody.empty() && (mode == ResponseMode::Full || result.truncated))
+    constexpr std::string_view truncation = "\r\n\r\n[响应超过 5 MB，内容已截断]";
+    if (result.prettyBody.empty() && (mode == ResponseMode::Full || result.truncated)) {
+        if (result.truncated) result.prettyBody.reserve(result.rawBody.size() + truncation.size());
         result.prettyBody = result.rawBody;
-    if (result.truncated) result.prettyBody += "\r\n\r\n[响应超过 5 MB，内容已截断]";
+    }
+    if (result.truncated) result.prettyBody += truncation;
+    releaseExcessCapacity(result.prettyBody);
 }
 
-wstring decodeBody(const string& bytes,const std::vector<KeyValueEntry>& headers) {
+string decodeBody(string bytes,const std::vector<KeyValueEntry>& headers) {
     string contentType=headerValue(headers,"Content-Type"),lowerType=contentType,charset;for(char& c:lowerType)c=(char)std::tolower((unsigned char)c);
     auto position=lowerType.find("charset");if(position!=string::npos){position=lowerType.find('=',position+7);if(position!=string::npos){charset=contentType.substr(position+1);auto end=charset.find(';');if(end!=string::npos)charset.resize(end);charset=trimAscii(charset);while(charset.size()>=2&&charset.front()=='"'&&charset.back()=='"'){charset.erase(charset.begin());charset.pop_back();}}}for(char& c:charset)c=(char)std::tolower((unsigned char)c);
     if(charset=="utf-16"||charset=="utf-16le"||charset=="unicode"){
-        if(bytes.empty())return {};size_t start=bytes.size()>=2&&(unsigned char)bytes[0]==0xFF&&(unsigned char)bytes[1]==0xFE?2:0;wstring result;result.reserve((bytes.size()-start)/2);for(size_t i=start;i+1<bytes.size();i+=2)result+=(wchar_t)((unsigned char)bytes[i]|((unsigned char)bytes[i+1]<<8));return result;
+        if(bytes.empty())return {};size_t start=bytes.size()>=2&&(unsigned char)bytes[0]==0xFF&&(unsigned char)bytes[1]==0xFE?2:0;wstring result;result.reserve((bytes.size()-start)/2);for(size_t i=start;i+1<bytes.size();i+=2)result+=(wchar_t)((unsigned char)bytes[i]|((unsigned char)bytes[i+1]<<8));return toUtf8(result);
     }
     if(charset=="utf-16be"){
-        size_t start=bytes.size()>=2&&(unsigned char)bytes[0]==0xFE&&(unsigned char)bytes[1]==0xFF?2:0;wstring result;result.reserve((bytes.size()-start)/2);for(size_t i=start;i+1<bytes.size();i+=2)result+=(wchar_t)(((unsigned char)bytes[i]<<8)|(unsigned char)bytes[i+1]);return result;
+        size_t start=bytes.size()>=2&&(unsigned char)bytes[0]==0xFE&&(unsigned char)bytes[1]==0xFF?2:0;wstring result;result.reserve((bytes.size()-start)/2);for(size_t i=start;i+1<bytes.size();i+=2)result+=(wchar_t)(((unsigned char)bytes[i]<<8)|(unsigned char)bytes[i+1]);return toUtf8(result);
     }
     UINT codePage=CP_UTF8;
     if(charset=="gbk"||charset=="gb2312")codePage=936;else if(charset=="gb18030")codePage=54936;
@@ -117,8 +121,19 @@ wstring decodeBody(const string& bytes,const std::vector<KeyValueEntry>& headers
     else if(charset=="windows-1252")codePage=1252;else if(charset=="iso-8859-1"||charset=="latin1")codePage=28591;else if(charset=="us-ascii")codePage=20127;
     if(bytes.empty())return {};
     int count=MultiByteToWideChar(codePage,codePage==CP_UTF8?MB_ERR_INVALID_CHARS:0,bytes.data(),(int)bytes.size(),nullptr,0);
-    if(!count&&codePage==CP_UTF8)count=MultiByteToWideChar(CP_UTF8,0,bytes.data(),(int)bytes.size(),nullptr,0);
-    if(!count)return toWide(bytes);wstring result((size_t)count,L'\0');MultiByteToWideChar(codePage,0,bytes.data(),(int)bytes.size(),result.data(),count);return result;
+    // Keep valid UTF-8 in its receive buffer. Invalid input still goes through
+    // the Windows decoder to replace malformed sequences as before.
+    if (codePage == CP_UTF8) {
+        if (count) {
+            releaseExcessCapacity(bytes);
+            return bytes;
+        }
+        count = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), (int)bytes.size(), nullptr, 0);
+    }
+    if (!count) return toUtf8(toWide(bytes));
+    wstring result((size_t)count,L'\0');
+    MultiByteToWideChar(codePage,0,bytes.data(),(int)bytes.size(),result.data(),count);
+    return toUtf8(result);
 }
 
 std::vector<KeyValueEntry> parseHeaders(const wstring& raw) {
@@ -459,7 +474,7 @@ HttpResult executeHttp(const RequestSnapshot& input, std::atomic<bool>& cancel,
         setFailureBody(uploadError.empty() ? normalizedHttpError(code) : uploadError);
     }
     if(result.transportSuccess){
-        result.rawBody=toUtf8(decodeBody(result.rawBody,result.headers));
+        result.rawBody=decodeBody(std::move(result.rawBody),result.headers);
         formatResponseBody(result, mode);
     }
     result.durationMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-started).count();

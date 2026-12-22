@@ -46,30 +46,79 @@ string jsonText(const Json& value) {
 
 using namespace feather::json_detail;
 namespace {
-void appendNormalizedString(const string& value,size_t& position,string& result) {
-    result+='"';++position;
-    auto appendCodePoint=[&](unsigned code){
-        if(code=='"'){result+="\\\"";return;}if(code=='\\'){result+="\\\\";return;}
-        if(code<0x20){result+="\\u00";result+="0123456789ABCDEF"[code>>4];result+="0123456789ABCDEF"[code&15];return;}
-        wstring wide;if(code<=0xFFFF)wide+=(wchar_t)code;else{code-=0x10000;wide+=(wchar_t)(0xD800+(code>>10));wide+=(wchar_t)(0xDC00+(code&0x3FF));}result+=toUtf8(wide);
-    };
-    auto hex=[](char c)->unsigned{return c>='0'&&c<='9'?(unsigned)(c-'0'):c>='a'&&c<='f'?(unsigned)(c-'a'+10):(unsigned)(c-'A'+10);};
-    while(position<value.size()){
-        char c=value[position++];if(c=='"'){result+='"';break;}if(c!='\\'){result+=c;continue;}
-        char escaped=value[position++];if(escaped=='u'){
-            unsigned code=0;for(int i=0;i<4;++i)code=(code<<4)+hex(value[position++]);
-            if(code>=0xD800&&code<=0xDBFF){position+=2;unsigned low=0;for(int i=0;i<4;++i)low=(low<<4)+hex(value[position++]);code=0x10000+((code-0xD800)<<10)+(low-0xDC00);}
-            appendCodePoint(code);
-        }else if(escaped=='/'){result+='/';}
-        else{result+='\\';result+=escaped;}
+// The parser has validated the escape and any surrogate pair. Encode straight
+// into the output, without converting each character through a UTF-16 string.
+void appendCodePoint(string& result, unsigned code) {
+    auto continuation = [&](unsigned part) { result += static_cast<char>(0x80 | (part & 0x3F)); };
+    if (code < 0x20) {
+        result += "\\u00";
+        result += "0123456789ABCDEF"[code >> 4];
+        result += "0123456789ABCDEF"[code & 15];
+    } else if (code < 0x80) {
+        if (code == '"' || code == '\\') result += '\\';
+        result += static_cast<char>(code);
+    } else if (code < 0x800) {
+        result += static_cast<char>(0xC0 | (code >> 6));
+        continuation(code);
+    } else if (code < 0x10000) {
+        result += static_cast<char>(0xE0 | (code >> 12));
+        continuation(code >> 6);
+        continuation(code);
+    } else {
+        result += static_cast<char>(0xF0 | (code >> 18));
+        continuation(code >> 12);
+        continuation(code >> 6);
+        continuation(code);
     }
+}
+
+void appendNormalizedString(const string& value, size_t& position, string& result) {
+    auto codeUnit = [&] {
+        unsigned code = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = value[position++];
+            const unsigned digit = c <= '9' ? c - '0' : c <= 'F' ? c - 'A' + 10 : c - 'a' + 10;
+            code = (code << 4) + digit;
+        }
+        return code;
+    };
+    // Copy through ordinary escapes, including escaped quotes, in one span.
+    size_t start = position++;
+    while (position < value.size()) {
+        const char c = value[position++];
+        if (c == '"') break;
+        if (c != '\\') continue;
+        const char escaped = value[position++];
+        if (escaped != 'u' && escaped != '/') continue;
+        result.append(value.data() + start, position - start - 2);
+        if (escaped == 'u') {
+            unsigned code = codeUnit();
+            if (code >= 0xD800 && code <= 0xDBFF) {
+                position += 2;
+                code = 0x10000 + ((code - 0xD800) << 10) + (codeUnit() - 0xDC00);
+            }
+            appendCodePoint(result, code);
+        } else result += '/';
+        start = position;
+    }
+    result.append(value.data() + start, position - start);
 }
 
 // Input is already validated. Preserve key order, duplicate keys and exact
 // numeric spelling, which cannot all be recovered from a materialized object.
-string formatValidated(const string& value, bool compact, bool windowsLines) {
+string formatValidated(const string& value, bool compact, bool windowsLines,
+                       const Parser::Layout* response = nullptr) {
     string output;
-    output.reserve(std::min(value.size(), JsonExpandedByteLimit));
+    size_t limit = JsonExpandedByteLimit;
+    if (response) {
+        // Existing responses count LF bytes toward the limit, unlike the editor.
+        const auto whitespace = response->spaces + response->newlines;
+        if (whitespace > limit) return {};
+        const auto estimate = response->tokenBytes + whitespace;
+        if (estimate > limit && value.find('\\') == string::npos) return {};
+        output.reserve(std::min(limit, estimate) + response->newlines);
+        limit += response->newlines;
+    } else output.reserve(std::min(value.size(), limit));
     size_t indent=0;
     auto newline=[&](){
         if(compact)return;
@@ -84,8 +133,8 @@ string formatValidated(const string& value, bool compact, bool windowsLines) {
         else if(c=='}'||c==']'){--indent;newline();output+=c;}
         else if(c==','){output+=c;newline();}
         else if(c==':'){output+=c;if(!compact)output+=' ';}
-        else if(!std::isspace((unsigned char)c))output+=c;
-        if(output.size()>JsonExpandedByteLimit)return {};
+        else if(c>' ')output+=c;
+        if(output.size()>limit)return {};
     }
     return output;
 }
@@ -102,6 +151,25 @@ string prettyJson(const string& value, bool compact) {
     if(!isValidJson(value))return value;
     auto output=formatValidated(value,compact,false);
     if(output.empty())return value;
+    return output;
+}
+
+string formatJsonResponse(const string& value) {
+    Parser::Layout layout;
+    if (Parser(value).validate(&layout)) {
+        auto formatted = formatValidated(value, false, true, &layout);
+        if (!formatted.empty()) return formatted;
+    }
+    // Invalid or oversized JSON still gets Windows line endings.
+    string output;
+    size_t start = 0;
+    for (size_t pos = value.find('\n'); pos != string::npos; pos = value.find('\n', pos + 1)) {
+        if (pos && value[pos - 1] == '\r') continue;
+        output.append(value.data() + start, pos - start);
+        output += "\r\n";
+        start = pos + 1;
+    }
+    output.append(value.data() + start, value.size() - start);
     return output;
 }
 

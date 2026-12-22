@@ -1,3 +1,4 @@
+#include "application/request_operations.h"
 #include "infrastructure/sqlite_workspace.h"
 #include "platform/encoding.h"
 #include "platform/identity.h"
@@ -214,6 +215,25 @@ void caseColumnUpdates() {
         check(editor.save(both) == WorkspaceSave::Saved && editor.baseline.matches(editor.data) &&
               Client(json).baseline == editor.baseline, label);
     };
+    // A repeated HTTP request creates a new snapshot even when only the timing changes.
+    const auto original = first.responseBody;
+    first.responseBody = ResponseBody(string("raw\0body", 8), "pretty");
+    first.responseSummary = "200 OK    42 ms";
+    const auto delta = planSave(editor.data, editor.baseline, both);
+    check(original.pending() && !original.sameSnapshot(first.responseBody) && !delta.catalog &&
+          delta.requests.empty() && delta.cases.size() == 1 && delta.cases[0].row == &first &&
+          delta.cases[0].payload && !delta.cases[0].raw && !delta.cases[0].pretty,
+          "a fresh response with identical bytes only changes case metadata");
+    check(editor.store.saveChanges(editor.data, delta) == WorkspaceSave::Saved,
+          "updating response timing does not rewrite either response column");
+    acceptSave(editor.baseline, delta);
+    const auto& saved = editor.baseline.cases.at(first.id);
+    auto view = saved.responseBody;
+    check(saved.summary == first.responseSummary && saved.responseBody.pending() &&
+          saved.responseBody.sameSnapshot(original) && view.load() && view == first.responseBody &&
+          Client(json).at(0).cases[0]->responseSummary == first.responseSummary,
+          "the original lazy reader resolves both columns at the new metadata version");
+
     first.name = "rename";
     second.responseSummary = "日常测试";
     saveAndReopen("case metadata edits omit both response columns, preserving embedded NUL and formatting");
@@ -224,6 +244,8 @@ void caseColumnUpdates() {
     first.responseBody = ResponseBody(first.responseBody.raw());
     second.responseBody = ResponseBody("raw replacement");
     saveAndReopen("a transaction can clear formatting for one case and replace only raw on another");
+    check(!original.load() && view.formatted() == "pretty" && first.responseBody.formatted() == first.responseBody.raw(),
+          "a later formatting change invalidates the old reader but preserves its loaded view");
     concurrent.at(0).url = "must roll back";
     concurrent.at(0).cases[0]->name = "stale metadata";
     check(concurrent.save({true, {}, {}}) == WorkspaceSave::Conflict &&
@@ -296,6 +318,87 @@ void lazyResponses() {
     item.name = "stale";
     check(reader.save({true, {}, {}}) == WorkspaceSave::Conflict, "a stale lazy case cannot overwrite newer data");
     check(fs::file_size(tmp.root / "lazy.db.bak.1")>=10*1024*1024, "lazy rename retains a pre-write backup");
+}
+
+void duplicateResponses() {
+    Sandbox tmp;
+    const auto json = tmp.root / "duplicate.json";
+    write(json, seed);
+    Client editor(json);
+    auto& requests = editor.folder().requests;
+    requests.push_back(cloneRequest(editor.at(0)));
+    auto& copy = editor.at(2);
+    const auto original = copy.cases[0]->responseBody;
+    check(original.pending() && original.sameSnapshot(editor.at(0).cases[0]->responseBody) &&
+          copy.cases[1]->responseBody.pending(), "copying a request shares pending snapshots without resolving them");
+
+    editor.at(0).cases[0]->name = "rename original";
+    check(editor.save({false, {}, {"test"}}) == WorkspaceSave::Saved &&
+          original.sameSnapshot(editor.store.storedResponse("test")) && !editor.baseline.requests.count(copy.id),
+          "a metadata-only source save advances the reader without saving the duplicate");
+    editor.at(0).cases[0]->responseBody = ResponseBody("replacement");
+    check(editor.save({false, {}, {"test"}}) == WorkspaceSave::Saved &&
+          !original.sameSnapshot(editor.store.storedResponse("test")) && Client(json).folder().requests.size() == 2,
+          "a scoped response replacement leaves the copy unsaved");
+    requests.erase(requests.begin());
+    check(editor.save({false, {"b"}, {}}) == WorkspaceSave::Saved &&
+          Client(json).folder().requests.size() == 1, "source deletion does not publish an unrelated draft");
+    auto first = copy.cases[0]->responseBody;
+    auto second = copy.cases[1]->responseBody;
+    check(first.load() && first.raw() == string("raw\0body", 8) && first.formatted() == "pretty" &&
+          second.load() && second.formatted() == "only raw" && copy.cases[0]->responseBody.pending(),
+          "both replaced and deleted sources remain readable through an unsaved duplicate");
+    check(editor.save({false, {copy.id}, {}}) == WorkspaceSave::Saved, "save the surviving copy independently");
+    Client reopened(json);
+    check(reopened.at(1).cases[0]->responseBody == first && reopened.at(1).cases[1]->responseBody == second &&
+          reopened.at(1).cases[0]->name == "样例", "retired data, formatting and the original name survive reopening");
+
+    Client stale(json);
+    stale.folder().requests.push_back(cloneRequest(stale.at(1)));
+    reopened.at(1).cases[1]->responseBody = ResponseBody("another window");
+    check(reopened.save({true, {}, {}}) == WorkspaceSave::Saved &&
+          stale.save({true, {}, {}}) == WorkspaceSave::Conflict && Client(json).folder().requests.size() == 2,
+          "a stale source version rolls back the whole copy instead of mixing responses");
+}
+
+void largeDuplicate() {
+    Sandbox tmp;
+    const auto json = tmp.root / "batch.json";
+    write(json, seed);
+    constexpr size_t mib = 1024 * 1024;
+    {
+        Client initial(json);
+        auto& items = initial.at(0).cases;
+        items.push_back(std::make_unique<ApiRequestCase>());
+        items.back()->id = "third";
+        for (size_t i = 0; i < items.size(); ++i)
+            items[i]->responseBody = ResponseBody(string(3 * mib, static_cast<char>('a' + i)), string(2 * mib, 'p'));
+        check(initial.save({true, {}, {}}) == WorkspaceSave::Saved, "seed a batch larger than the writer page cache");
+    }
+    Client editor(json);
+    const auto start = std::chrono::steady_clock::now();
+    auto copy = cloneRequest(editor.at(0));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    std::cout << "15 MiB response clone (us): "
+              << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() << '\n';
+    check(std::all_of(copy->cases.begin(), copy->cases.end(), [](const auto& item) {
+        return item->responseBody.pending() && item->responseBody.residentBytes() == 0;
+    }), "a large duplicate retains no response buffers");
+    copy->cases[0]->name = "local edit";
+    editor.folder().requests.push_back(std::move(copy));
+    editor.at(0).cases[0]->responseBody = ResponseBody("new");
+    editor.at(0).cases.erase(editor.at(0).cases.begin() + 1);
+    check(editor.save({true, {}, {}}) == WorkspaceSave::Saved,
+          "large copies read old columns before source updates and deletes in the same transaction");
+    Client reader(json);
+    check(reader.at(0).cases.size() == 2 && reader.at(0).cases[0]->responseBody.raw() == "new" &&
+          reader.at(2).cases.size() == 3 && reader.at(2).cases[0]->name == "local edit",
+          "copy and source commit their own metadata and edits");
+    for (size_t i = 0; i < 3; ++i) {
+        auto view = reader.at(2).cases[i]->responseBody;
+        check(view.load() && view.raw() == string(3 * mib, static_cast<char>('a' + i)) &&
+              view.formatted() == string(2 * mib, 'p'), "copied raw and pretty bytes match the original snapshot");
+    }
 }
 
 void walBackup() {
@@ -401,6 +504,8 @@ int main() {
         migrationAndSaving();
         caseColumnUpdates();
         lazyResponses();
+        duplicateResponses();
+        largeDuplicate();
         walBackup();
         protection();
         return 0;

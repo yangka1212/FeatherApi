@@ -25,8 +25,26 @@ struct SaveDelta {
     std::vector<const ApiRequest*> requests;
     std::vector<CaseChange> cases;
     std::optional<std::vector<std::string>> catalog;
+    // Excluded drafts are never written. Their readers may need the old
+    // response if this transaction removes or replaces the source row.
+    std::vector<ResponseBody> draftResponses;
     bool empty() const { return requests.empty() && cases.empty() && !catalog; }
 };
 
+// Capture cheap field differences first. A background caller must replace
+// borrowed row pointers with its own copies before comparing response bytes.
+struct SavePlan {
+    struct Case {
+        const ApiRequestCase* row;
+        bool payload;
+        std::optional<ResponseBody> previous; // absent for a new case
+    };
+    SaveDelta delta;
+    std::vector<Case> candidates;
+    bool empty() const { return candidates.empty() && delta.empty(); }
+    void compareResponses();
+};
+
+SavePlan prepareSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection);
 SaveDelta planSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection);
 void acceptSave(WorkspaceContent& saved, const SaveDelta& delta);

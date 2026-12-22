@@ -31,16 +31,21 @@ public:
     // A deferred copy holds only a versioned reader. Resolve on a short-lived
     // copy so a tab or a workspace baseline never pins every response it saw.
     using Reader = std::function<bool(std::string&, std::string&)>;
-    static ResponseBody deferred(Reader read) {
+    static ResponseBody deferred(Reader read, std::string sourceId = {}) {
         ResponseBody result;
-        result.reader_ = std::make_shared<const Reader>(std::move(read));
+        result.reader_ = std::make_shared<const Source>(Source{std::move(read), std::move(sourceId)});
         return result;
     }
     bool pending() const { return reader_ && !data_; }
+    // A lookup hint only. The store must also match the snapshot identity.
+    const std::string& sourceId() const {
+        static const std::string empty;
+        return reader_ ? reader_->id : empty;
+    }
     bool load() const {
         if (!pending()) return true;
         Text value;
-        if (!(*reader_)(value.raw, value.formatted)) return false;
+        if (!reader_->read(value.raw, value.formatted)) return false;
         if (value.raw == value.formatted) value.formatted = {};
         data_ = std::make_shared<const Text>(std::move(value));
         return true;
@@ -62,8 +67,9 @@ public:
 
 private:
     struct Text { std::string raw, formatted; };
+    struct Source { Reader read; std::string id; };
     mutable std::shared_ptr<const Text> data_;
-    std::shared_ptr<const Reader> reader_;
+    std::shared_ptr<const Source> reader_;
     const Text& text() const {
         if (!load()) throw std::runtime_error("Unavailable response revision");
         static const Text empty;

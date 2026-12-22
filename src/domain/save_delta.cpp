@@ -4,11 +4,12 @@
 #include <string_view>
 
 namespace {
-CaseChange changedFields(const ApiRequestCase& item, const CaseContent& previous) {
-    auto before = previous.responseBody;
+CaseChange changedFields(const SavePlan::Case& candidate) {
+    const auto& item = *candidate.row;
+    if (!candidate.previous) return {&item};
+    auto before = *candidate.previous;
     auto after = item.responseBody;
-    const bool payload = !previous.request.matches(item) || previous.summary != item.responseSummary ||
-                         !sameEntries(previous.headers, item.responseHeaders);
+    const bool payload = candidate.payload;
     // The tab and baseline usually share their immutable response. In that
     // case even a large body requires no byte comparisons on a rename.
     if (before.sameSnapshot(after)) return {&item, payload, false, false};
@@ -23,7 +24,8 @@ CaseChange changedFields(const ApiRequestCase& item, const CaseContent& previous
 struct Planner {
     const WorkspaceContent& saved;
     const SaveSelection& selection;
-    SaveDelta delta;
+    SaveDelta& delta;
+    std::vector<SavePlan::Case>& candidates;
     size_t matched = 0;
 
     // Compare the incoming catalog in place. Editing an existing request
@@ -48,7 +50,11 @@ struct Planner {
         if (added && !selected &&
             std::none_of(request.cases.begin(), request.cases.end(), [&](const auto& item) {
                 return selection.cases.count(item->id);
-            })) return;
+            })) {
+            for (const auto& item : request.cases)
+                if (item->responseBody.pending()) delta.draftResponses.push_back(item->responseBody);
+            return;
+        }
 
         emit("request");
         emit(request.id);
@@ -59,13 +65,22 @@ struct Planner {
             const auto previous = saved.cases.find(item->id);
             // Cloning a request also clones its cases with new IDs.
             const bool include = added || selection.all || selection.cases.count(item->id);
-            if (!include && previous == saved.cases.end()) continue;
+            if (!include && previous == saved.cases.end()) {
+                if (item->responseBody.pending()) delta.draftResponses.push_back(item->responseBody);
+                continue;
+            }
             emit("case");
             emit(item->id);
             if (!include) continue;
-            const auto change = previous == saved.cases.end() ? CaseChange{item.get()}
-                                                               : changedFields(*item, previous->second);
-            if (change.payload || change.raw || change.pretty) delta.cases.push_back(change);
+            if (previous == saved.cases.end()) {
+                candidates.push_back({item.get(), true, std::nullopt});
+                continue;
+            }
+            const auto& prior = previous->second;
+            const bool payload = !prior.request.matches(*item) || prior.summary != item->responseSummary ||
+                                 !sameEntries(prior.headers, item->responseHeaders);
+            if (payload || !prior.responseBody.sameSnapshot(item->responseBody))
+                candidates.push_back({item.get(), payload, prior.responseBody});
         }
         emit("end-request");
     }
@@ -105,13 +120,29 @@ void acceptCatalog(WorkspaceContent& saved, const std::vector<std::string>& cata
 }
 }
 
-SaveDelta planSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection) {
-    Planner planner{saved, selection, {}};
+SavePlan prepareSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection) {
+    SavePlan plan;
+    Planner planner{saved, selection, plan.delta, plan.candidates};
     for (const auto& folder : data.folders) planner.visit(*folder);
     // Removing a trailing root folder can leave a strict matching prefix.
-    if (!planner.delta.catalog && planner.matched != saved.catalog.size())
-        planner.delta.catalog.emplace(saved.catalog.begin(), saved.catalog.begin() + planner.matched);
-    return std::move(planner.delta);
+    if (!plan.delta.catalog && planner.matched != saved.catalog.size())
+        plan.delta.catalog.emplace(saved.catalog.begin(), saved.catalog.begin() + planner.matched);
+    return plan;
+}
+
+void SavePlan::compareResponses() {
+    delta.cases.clear();
+    delta.cases.reserve(candidates.size());
+    for (const auto& candidate : candidates) {
+        const auto change = changedFields(candidate);
+        if (change.payload || change.raw || change.pretty) delta.cases.push_back(change);
+    }
+}
+
+SaveDelta planSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection) {
+    auto plan = prepareSave(data, saved, selection);
+    plan.compareResponses();
+    return std::move(plan.delta);
 }
 
 void acceptSave(WorkspaceContent& saved, const SaveDelta& delta) {
@@ -120,7 +151,13 @@ void acceptSave(WorkspaceContent& saved, const SaveDelta& delta) {
         saved.requests.insert_or_assign(request->id, RequestContent::from(*request));
     for (const auto& change : delta.cases) {
         const auto& item = *change.row;
-        if (change.payload) saved.cases.insert_or_assign(item.id, CaseContent::from(item));
-        else saved.cases.at(item.id).responseBody = item.responseBody;
+        if (change.payload) {
+            auto content = CaseContent::from(item);
+            // SQLite advances the existing reader's revision for a metadata
+            // update. Keep that reader even if the submitted bytes were fresh.
+            if (!change.raw && !change.pretty)
+                content.responseBody = saved.cases.at(item.id).responseBody;
+            saved.cases.insert_or_assign(item.id, std::move(content));
+        } else saved.cases.at(item.id).responseBody = item.responseBody;
     }
 }

@@ -310,6 +310,58 @@ void testWorkspaceRecovery(const std::filesystem::path& root) {
           "external removal is not mistaken for permission to re-create the workspace");
 }
 
+void testOpenApiParameterOverrides() {
+    OpenApiImportPlan plan;
+    std::wstring error;
+    const auto document=R"({
+        "openapi":"3.0.1",
+        "components":{"parameters":{
+            "Page":{"in":"query","name":"page","example":"first","description":"shared"},
+            "Header":{"in":"header","name":"page","example":"new"}
+        }},
+        "paths":{"/items":{
+            "parameters":[
+                {"$ref":"#/components/parameters/Page"},
+                {"in":"query","name":"sort","example":"desc"},
+                {"in":"header","name":"Page","example":"old","description":"shared"}
+            ],
+            "get":{"parameters":[
+                {"in":"query","name":"Page","example":"case-sensitive"},
+                {"in":"QUERY","name":"page","schema":{"type":"integer","default":2,"description":"local"}},
+                {"$ref":"#/components/parameters/Header"}
+            ]},
+            "post":{}
+        }}
+    })";
+    check(prepareOpenApiImport(document,plan,error)&&plan.requests.size()==2,
+          "OpenAPI imports both operations sharing path parameters");
+    if(plan.requests.size()!=2)return;
+    const auto& get=plan.requests[0];
+    const auto& post=plan.requests[1];
+    check(sameEntries(get.query,{{true,"page","2","number","local"},{true,"sort","desc","string",""},
+                                 {true,"Page","case-sensitive","string",""}}),
+          "operation query replaces inherited metadata in place and preserves distinct casing");
+    check(sameEntries(get.headers,{{true,"page","new","string",""}}),
+          "referenced headers override by case-insensitive name independently of query parameters");
+    check(sameEntries(post.query,{{true,"page","first","string","shared"},{true,"sort","desc","string",""}})&&
+          sameEntries(post.headers,{{true,"Page","old","string","shared"}}),
+          "other operations still inherit the original path parameters");
+    ApiFolder imported;
+    const auto applied=applyOpenApiImport(imported,plan,false);
+    check(applied.added==2 && imported.requests.size()==2 &&
+          buildRequestUrl({"GET",imported.requests[0]->url,imported.requests[0]->query})==
+              "/items?page=2&sort=desc&Page=case-sensitive",
+          "the imported request URL contains only the effective value for each query name");
+
+    const auto swagger=R"({"swagger":"2.0","paths":{"/search":{
+        "parameters":[{"in":"query","name":"q","type":"integer","default":7}],
+        "post":{"parameters":[{"in":"query","name":"q","type":"string"},{"in":"body","name":"q"}]}
+    }}})";
+    check(prepareOpenApiImport(swagger,plan,error)&&plan.requests.size()==1&&
+          sameEntries(plan.requests[0].query,{{true,"q","","string",""}})&&plan.requests[0].bodyType=="JSON",
+          "Swagger overrides clear inherited defaults and preserve a body with the same name");
+}
+
 void testOpenApiPlan() {
     OpenApiImportPlan plan;
     std::wstring error;
@@ -404,6 +456,62 @@ struct LoopbackExchange {
     }
     ~LoopbackExchange(){if(worker.joinable())worker.join();if(listener!=INVALID_SOCKET)closesocket(listener);}
 };
+
+void testResponseFormatting() {
+    using std::string;
+    const string source = R"({"n":-0.21e+03,"n":[{},[],null],"s":"\u0041\u00e9\u540c\uD83D\uDE80\/\u0022\u005C\u001f\n"})";
+    const string expected = "{\r\n  \"n\": -0.21e+03,\r\n  \"n\": [\r\n    {},\r\n    [],\r\n    null\r\n  ],\r\n"
+                            R"(  "s": "Aé同🚀/\"\\\u001F\n")" "\r\n}";
+    check(formatJsonResponse(source) == expected,
+          "response formatting preserves duplicate keys, number spelling, escapes and Unicode with CRLF");
+    check(formatJsonResponse("{\n  \"x\":\r\n}\r") == "{\r\n  \"x\":\r\n}\r",
+          "malformed JSON normalizes only lone line feeds");
+
+    // n nested arrays around an empty string occupy 2*(n+1)^2 LF bytes.
+    constexpr size_t depth = 2047;
+    const auto nested = [](const string& value) {
+        return string(depth, '[') + '"' + value + '"' + string(depth, ']');
+    };
+    const string atLimit = nested("");
+    const string oversized = nested("x");
+    check(formatJsonResponse(atLimit).size() == JsonExpandedByteLimit + 2 * depth &&
+          formatJsonResponse(oversized) == oversized,
+          "response expansion checks 8 MiB before adding the Windows carriage returns");
+    string escaped;
+    for (size_t i = 0; i < 8190; ++i) escaped += "\\u0061";
+    const string normalized = string(depth - 1, '[') + '"' + escaped + '"' + string(depth - 1, ']');
+    check(formatJsonResponse(normalized).size() == JsonExpandedByteLimit + 2 * (depth - 1),
+          "normalization may shrink an overestimated response back to exactly 8 MiB");
+}
+
+void testResponseDecoding() {
+    using std::string;
+    auto receive = [](const string& bytes, const string& charset) {
+        LoopbackExchange server;
+        server.responseBody = bytes;
+        server.responseContentType = "application/json; charset=" + charset;
+        if (!server.start()) return HttpResult{};
+        RequestSnapshot request;
+        request.url = "http://127.0.0.1:" + std::to_string(server.port) + "/body";
+        std::atomic<bool> cancel{false};
+        return executeHttp(request, cancel, nullptr, ResponseMode::Compact);
+    };
+    const auto invalid = receive("\"\xFF\"", "utf-8");
+    const auto legacy = receive("\"\xE9\"", "windows-1252");
+    const auto utf16 = receive(string("\xFF\xFE\"\0\x0C\x54\"\0", 8), "utf-16");
+    check(invalid.transportSuccess && invalid.rawBody == "\"\uFFFD\"" && invalid.prettyBody.empty() &&
+          legacy.transportSuccess && legacy.rawBody == "\"é\"" && utf16.transportSuccess && utf16.rawBody == "\"同\"",
+          "invalid UTF-8 uses replacement characters and other charsets are still transcoded");
+
+    const string suffix = "中文🚀\"]";
+    const string body = "[\"" + string(2 * 1024 * 1024 - 2 - suffix.size(), 'x') + suffix;
+    const auto atLimit = receive(body, "utf-8");
+    const auto overLimit = receive(body + " ", "utf-8");
+    check(atLimit.transportSuccess && atLimit.rawBody == body &&
+          atLimit.prettyBody == "[\r\n  " + body.substr(1, body.size() - 2) + "\r\n]" &&
+          overLimit.transportSuccess && overLimit.rawBody == body + " " && overLimit.prettyBody.empty(),
+          "UTF-8 JSON auto-formatting includes exactly 2 MiB and skips one byte over");
+}
 }
 
 int main() {
@@ -504,6 +612,7 @@ int main() {
     std::error_code cleanupError;std::filesystem::remove_all(tempRoot,cleanupError);
 
     testOpenApiPlan();
+    testOpenApiParameterOverrides();
     const std::string openApi=R"({
       "openapi":"3.0.1",
       "servers":[{"url":"https://api.example.com"}],
@@ -628,6 +737,8 @@ int main() {
     check(prettyJson(R"({"text":"\u540C\u6B65\/ok","quote":"\u0022"})").find("同步/ok")!=std::string::npos&&prettyJson(R"({"text":"\u540C\u6B65\/ok","quote":"\u0022"})").find(R"("quote": "\"")")!=std::string::npos,"JSON formatting keeps readable Unicode and relaxed escaping like WPF");
     check(prettyJson(R"({"object":{},"array":[]})").find(R"("object": {})")!=std::string::npos&&prettyJson(R"({"object":{},"array":[]})").find(R"("array": [])")!=std::string::npos,"JSON formatting keeps empty objects and arrays compact like WPF");
     check(prettyJson("plain { text") == "plain { text","JSON pretty leaves non-JSON text unchanged");
+    testResponseFormatting();
+    if (winsockReady) testResponseDecoding();
 
     std::atomic<bool> cancel=false;
     RequestSnapshot queryUrl;queryUrl.url="https://example.test/items?sort=asc#top";queryUrl.query={{true," page ","1"},{true,"q","测试 空格"},{false,"ignored","x"}};

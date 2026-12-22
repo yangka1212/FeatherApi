@@ -648,14 +648,14 @@ static void pressResponseFindEnter(bool previous) {
     if(previous)keys[VK_SHIFT]|=0x80;else keys[VK_SHIFT]&=0x7f;
     SetKeyboardState(keys);SendMessageW(gResponseFindEdit,WM_KEYDOWN,VK_RETURN,0);SetKeyboardState(originalKeys);
 }
-static LRESULT CALLBACK observeResponseWrites(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
+static LRESULT CALLBACK observeEditorWrites(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
     if(message==WM_SETTEXT)++*reinterpret_cast<int*>(data);
     return DefSubclassProc(h,message,w,l);
 }
 static void runResponseRefreshTests(const std::shared_ptr<TabState>& tab) {
     // Exercise the same pending and completion UI transitions without starting a network worker.
     int writes=0;
-    SetWindowSubclass(gResponseBody,observeResponseWrites,72,(DWORD_PTR)&writes);
+    SetWindowSubclass(gResponseBody,observeEditorWrites,72,(DWORD_PTR)&writes);
     DWORD start=0,end=0;responseSelection(start,end);
     POINT scroll{};SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&scroll);
     const auto position=gResponseFindPosition;
@@ -672,11 +672,17 @@ static void runResponseRefreshTests(const std::shared_ptr<TabState>& tab) {
     cancelCurrent();finish(tab,false,true);
     check(viewPreserved()&&textOf(gSummary).find(L"已取消")==0,
           "cancellation updates the status without replacing the selected response");
+    const auto previousBody=tab->responseBody;
+    const auto previousSummary=tab->responseSummary;
+    showPendingRequest(*tab);cancelCurrent();finish(tab,true,false,201);
+    check(!tab->sending && tab->oldResponse && viewPreserved() && textOf(gSummary).find(L"已取消")==0 &&
+          tab->responseBody.sameSnapshot(previousBody) && tab->responseSummary==previousSummary,
+          "cancellation wins even if the queued HTTP result reports success");
     showPendingRequest(*tab);finish(tab,false);
     check(viewPreserved()&&textOf(gValidation)==L"模拟连接失败"&&textOf(gSummary).find(L"正在显示上次响应")!=wstring::npos,
           "network errors preserve the response selection, scroll and match count");
     showPendingRequest(*tab);finish(tab,true,false,500);
-    RemoveWindowSubclass(gResponseBody,observeResponseWrites,72);
+    RemoveWindowSubclass(gResponseBody,observeEditorWrites,72);
     check(writes==1&&responseText()==L"{\"new\":true}"&&textOf(gFindStatus)==L"未找到"&&textOf(gValidation).empty(),
           "a new HTTP error response replaces the body once and refreshes the search results");
 }
@@ -769,7 +775,122 @@ static LRESULT CALLBACK countStyleWrites(HWND h,UINT message,WPARAM w,LPARAM l,U
     if(message==EM_SETCHARFORMAT || message==EM_SETPARAFORMAT)++*reinterpret_cast<int*>(data);
     return DefSubclassProc(h,message,w,l);
 }
+static void runProgressiveResponseTests(const std::shared_ptr<TabState>& tab,ApiRequest* otherRequest) {
+    // Deliberately place a CRLF and a surrogate pair across consecutive batches.
+    wstring pretty=L"[\r\n";
+    for(int i=0;i<80;++i)pretty+=L"  \"item\",\r\n";
+    pretty.resize(RESPONSE_CHUNK-1,L' ');
+    pretty+=L"\r\n  \"";
+    pretty.resize(2*RESPONSE_CHUNK,L'x');
+    pretty+=L"🚀中文\",\r\n  \"tail-only\"\r\n]";
+    auto expected=pretty;
+    expected.erase(std::remove(expected.begin(),expected.end(),L'\n'),expected.end());
+    const string raw="[\""+string(3*RESPONSE_CHUNK,'r')+"\",\"tail-only\"]";
+    int loads=0;
+    tab->rawView=false;
+    tab->responseBody=ResponseBody::deferred([&](string& original,string& formatted){
+        ++loads;original=raw;formatted=toUtf8(pretty);return true;
+    });
+    showResponsePage();
+    const auto formattedEditor=gResponseBody;
+    check(gResponseView.rendered==RESPONSE_CHUNK+1 && responseRange(0,8)==expected.substr(0,8),
+          "the first response batch displays immediately and includes a complete CRLF");
+    gResponsePage=1;showResponsePage();gResponsePage=0;showResponsePage();
+    SendMessageW(gResponseBody,EM_SETSEL,5,9);
+    SendMessageW(gResponseBody,EM_LINESCROLL,0,4);
+    POINT scroll{},after{};
+    SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&scroll);
+    appendResponseChunk();
+    check(gResponseView.rendered==2*RESPONSE_CHUNK+2 && loads==1,
+          "returning from headers resumes a partial response without splitting a surrogate pair");
+    appendResponseChunk();
+    SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&after);
+    DWORD start=0,end=0;responseSelection(start,end);
+    check(gResponseView.pendingText.empty() && responseText()==expected && start==5 && end==9 &&
+          scroll.y>0 && scroll.y==after.y && (GetWindowLongW(gResponseBody,GWL_STYLE)&ES_READONLY),
+          "appending a response preserves text, selection, scroll position and read-only state");
+
+    int writes=0;
+    SetWindowSubclass(formattedEditor,observeEditorWrites,73,(DWORD_PTR)&writes);
+    tab->rawView=true;showResponsePage();
+    auto rawEditor=gResponseBody;
+    const bool loading=rawEditor!=formattedEditor && !gResponseView.pendingText.empty();
+    SendMessageW(gResponseBody,EM_SETSEL,0,-1);
+    responseSelection(start,end);
+    check(loading && gResponseView.pendingText.empty() && !start && end>=raw.size() && responseText()==toWide(raw),
+          "Select All before idle includes the complete raw document");
+    tab->rawView=false;showResponsePage();
+    check(gResponseBody==formattedEditor && gCachedEditor==rawEditor && loads==1 && !writes,
+          "switching between large modes reuses both editors and a single deferred read");
+    SetFocus(gResponseFind);showResponseFind(true);
+    setText(gResponseFindEdit,L"item");refreshResponseFind(true);
+    check(gResponseSearch.matches().size()==80 && !hasAutomaticBackground(responseFormatAt(5)),
+          "the formatted mode has its own search offsets");
+    tab->rawView=true;gResponseFindPosition=wstring::npos;showResponsePage();
+    check(gResponseBody==rawEditor && gResponseSearch.matches().empty() && !gCachedView.search.indexed(),
+          "switching modes clears cached highlights and searches the raw representation");
+    showResponseFind(false);
+    tab->rawView=false;showResponsePage();
+    check(hasAutomaticBackground(responseFormatAt(5)) && !gResponseSearch.indexed(),
+          "closing search in the other mode leaves no stale highlights");
+
+    auto replay=new HttpCompletion();
+    replay->tab=tab;replay->result.transportSuccess=true;replay->result.statusCode=202;
+    replay->result.headers={{true,"X-New","yes"}};
+    replay->result.rawBody=raw;replay->result.prettyBody=toUtf8(pretty);
+    SendMessageW(gWindow,WM_HTTP_DONE,(WPARAM)replay,0);
+    RemoveWindowSubclass(formattedEditor,observeEditorWrites,73);
+    check(loads==1 && !writes && tab->statusCode==202 && tab->responseHeaders.size()==1 &&
+          tab->responseHeaders.front().key=="X-New" && gResponseView.matches(tab) &&
+          gResponseBody==formattedEditor && gCachedEditor==rawEditor && !tab->responseBody.pending(),
+          "an identical HTTP body reuses both views while replacing headers, status and the saved reader");
+
+    tab->responseBody=ResponseBody(raw);showResponsePage();
+    check(!gResponseView.pendingText.empty(),"a changed response starts a fresh progressive render");
+    openRequest(otherRequest);
+    appendResponseChunk();
+    check(gResponseView.pendingText.empty() && gResponseView.owner.lock()==selectedTab() &&
+          responseText()!=toWide(raw),"switching tabs discards unfinished text before the next idle pass");
+    openRequest(tab->request,tab->requestCase);
+    gResponseFindQuery.clear();setText(gResponseFindEdit,L"");
+    SetFocus(gResponseFind);showResponseFind(true);
+    setText(gResponseFindEdit,L"TAIL-only");
+    pressResponseFindEnter(false);
+    check(gResponseView.pendingText.empty() && gResponseSearch.matches().size()==1 &&
+          gResponseFindPosition==raw.find("tail-only"),"searching during load reaches the final batch");
+    showResponseFind(false);
+    tab->selectionStart=tab->selectionEnd=0;tab->responseScroll={};
+    int plainWrites=0;
+    SetWindowSubclass(gResponseBody,observeEditorWrites,73,(DWORD_PTR)&plainWrites);
+    tab->rawView=true;showResponsePage();tab->rawView=false;showResponsePage();
+    RemoveWindowSubclass(gResponseBody,observeEditorWrites,73);
+    check(!plainWrites && !gCachedEditor && responseText()==toWide(raw),
+          "identical unstyled representations share one editor across mode changes");
+
+    // The wire limit does not apply to indentation. Ensure TOM appends still
+    // reach the end of a response longer than five million editor positions.
+    string nested(1650,'[');
+    nested+="\"deep-tail\"";
+    nested.append(1650,']');
+    tab->responseBody=ResponseBody(nested,formatJsonResponse(nested));
+    showResponsePage();
+    const bool started=!gResponseView.pendingText.empty();
+    while(!gResponseView.pendingText.empty())appendResponseChunk();
+    auto expanded=toWide(tab->responseBody.formatted());
+    expanded.erase(std::remove(expanded.begin(),expanded.end(),L'\n'),expanded.end());
+    check(started && expanded.size()>5*1024*1024 && responseText()==expanded,
+          "a deeply indented JSON response retains all closing brackets beyond the wire limit");
+    tab->responseBody=ResponseBody(raw+" ");showResponsePage();
+    gResponsePage=1;showResponsePage();
+    finish(tab,true);
+    check(gResponseView.pendingText.empty() && !gResponseView.body.residentBytes(),
+          "a new response on Headers releases an obsolete partial render immediately");
+    gResponsePage=0;showResponsePage();
+    check(!gCachedEditor && gResponseView.pendingText.empty() && responseText().find(L"new")!=wstring::npos,
+          "a response replaced on Headers cannot resume its old body or cached mode");
+}
 static void runResponseFindTests(const std::shared_ptr<TabState>& tab,ApiRequest* request,ApiRequestCase* requestCase,ApiRequest* otherRequest) {
+    runProgressiveResponseTests(tab,otherRequest);
     tab->rawView=false;
     std::string dense="[\r\n";
     for(int i=0;i<5000;++i)dense+="  {\"id\": 123, \"active\": true},\r\n";
@@ -779,9 +900,9 @@ static void runResponseFindTests(const std::shared_ptr<TabState>& tab,ApiRequest
     showResponsePage();
     const auto loaded=GetTickCount64();
     int writes=0;
-    SetWindowSubclass(gResponseBody,observeResponseWrites,72,(DWORD_PTR)&writes);
+    SetWindowSubclass(gResponseBody,observeEditorWrites,72,(DWORD_PTR)&writes);
     gResponsePage=1;showResponsePage();gResponsePage=0;showResponsePage();
-    RemoveWindowSubclass(gResponseBody,observeResponseWrites,72);
+    RemoveWindowSubclass(gResponseBody,observeEditorWrites,72);
     std::cout<<"Dense response load / headers round trip (ms): "<<loaded-begin<<" / "<<GetTickCount64()-loaded<<std::endl;
     check(!writes && responseText().find(L"tail-only")!=wstring::npos,
           "returning from headers keeps the large JSON response without rewriting it");
@@ -794,13 +915,13 @@ static void runResponseFindTests(const std::shared_ptr<TabState>& tab,ApiRequest
     DWORD from=0,to=0;responseSelection(from,to);
     check(!reads && responseText().substr(from,to-from)==L"id","double click on a large JSON key reads only its line");
     auto editor=gResponseBody;
-    SetWindowSubclass(editor,observeResponseWrites,72,(DWORD_PTR)&writes);
+    SetWindowSubclass(editor,observeEditorWrites,72,(DWORD_PTR)&writes);
     const auto switchStart=GetTickCount64();
     openRequest(otherRequest);
     check(gResponseBody!=editor && !(GetWindowLongPtrW(editor,GWL_STYLE)&WS_VISIBLE),
           "a large response stays hidden when switching tabs");
     openRequest(request,requestCase);
-    RemoveWindowSubclass(editor,observeResponseWrites,72);
+    RemoveWindowSubclass(editor,observeEditorWrites,72);
     std::cout<<"Dense response request tab round trip (ms): "<<GetTickCount64()-switchStart<<std::endl;
     responseSelection(from,to);
     check(gResponseBody==editor && !writes && responseText().substr(from,to-from)==L"id",
@@ -1044,6 +1165,42 @@ static void runTreeExpansionTests(ApiRequest* request,ApiRequest* second) {
     check(probe.resets==0,"closing clean active, inactive, and all tabs never clears the sidebar tree");
     RemoveWindowSubclass(gTree,observeTreeRedraw,72);
     TreeView_Expand(gTree,folderItem(),TVE_EXPAND);openRequest(request);
+}
+static void runTabBodyRetentionTests(ApiRequest* request, ApiRequest* second) {
+    openRequest(request, request->cases.front().get());
+    openRequest(second);
+    const auto active = selectedTab();
+    active->editorPage = 2;
+    loadEditor();
+    const auto original = textOf(gBody);
+    SendMessageW(gBody, EM_SETSEL, 6, 10);
+    SendMessageW(gBody, EM_REPLACESEL, TRUE, (LPARAM)L"false");
+    SendMessageW(gBody, EM_SETSEL, 2, 4);
+    const auto edited = textOf(gBody);
+    int writes = 0;
+    SetWindowSubclass(gBody, observeEditorWrites, 72, (DWORD_PTR)&writes);
+    auto retained = [&] {
+        CHARRANGE selection{};
+        SendMessageW(gBody, EM_EXGETSEL, 0, (LPARAM)&selection);
+        return selectedTab() == active && gDisplayedTab.lock() == active && !writes &&
+               selection.cpMin == 2 && selection.cpMax == 4 && SendMessageW(gBody, EM_CANUNDO, 0, 0) &&
+               textOf(gBody) == edited && second->body == toUtf8(edited);
+    };
+    closeTab(0);
+    check(gTabs.size() == 2 && gSelectedTab == 1 && retained(),
+          "closing an earlier tab preserves the selected body's text, selection and undo history without reloading");
+    closeTabRange(gSelectedTab, IDM_TAB_CLOSE_OTHERS);
+    check(gTabs.size() == 1 && gSelectedTab == 0 && retained(),
+          "closing other tabs keeps the active body editor intact");
+    openRequest(second);
+    switchRequestTab(false);
+    check(retained(), "reselecting the active request leaves the body editor intact");
+    RemoveWindowSubclass(gBody, observeEditorWrites, 72);
+    SendMessageW(gBody, EM_UNDO, 0, 0);
+    saveEditor();
+    check(textOf(gBody) == original && !tabDirty(*active), "undo after closing other tabs restores the saved body");
+    closeTab(gSelectedTab);
+    openRequest(request);
 }
 static void runTreeDiscardRedrawTests(ApiRequest* request) {
     const int previousChoice=closeChoice;closeChoice=IDNO;
@@ -1398,9 +1555,15 @@ static void testScopedSaving(ApiRequest* request, ApiRequest* second, ApiRequest
           !workspaceDirty(), "explicit Save All submits all pending tabs");
 
     const auto oldReader=gServices.storedResponse;
-    int loads=0;
+    std::atomic<int> loads=0;
+    const DWORD uiThread=GetCurrentThreadId();
+    std::atomic<DWORD> readerThread=0;
+    std::promise<void> allowCompare;
+    const auto compareGate=allowCompare.get_future().share();
     gServices.storedResponse=[&](const string&){
         return ResponseBody::deferred([&](string& raw,string&){
+            readerThread=GetCurrentThreadId();
+            if(readerThread!=uiThread)compareGate.wait_for(std::chrono::seconds(2));
             ++loads;raw="on disk";return true;
         });
     };
@@ -1416,16 +1579,79 @@ static void testScopedSaving(ApiRequest* request, ApiRequest* second, ApiRequest
     showResponsePage();showResponsePage();
     check(loads==1 && responseText()==L"on disk" && selectedTab()->responseBody.pending() &&
           !tabDirty(*selectedTab()),"rendering loads a saved response once without pinning it in the tab");
+    const auto savedReader=item->responseBody;
+    caseTab->responseBody=ResponseBody("on disk");
+    caseTab->responseSummary=L"200 OK    73 ms";
+    SendMessageW(gWindow,WM_COMMAND,IDM_SAVE_ALL,0);
+    check(gPendingSave && loads==1 && textOf(gSave)==L"保存中",
+          "Save All returns before comparing a new response with the saved revision");
+    setText(gBody,L"newer draft during comparison");
+    allowCompare.set_value();
+    check(finishSave() && loads==2 && readerThread==writerThread && readerThread!=uiThread &&
+          cases==std::vector<string>{item->id} && item->responseSummary=="200 OK    73 ms" &&
+          item->responseBody.pending() && item->responseBody.sameSnapshot(savedReader) &&
+          caseTab->responseBody.pending() && gSavedContent.cases.at(item->id).responseBody.pending() &&
+          tabDirty(*caseTab) && textOf(gBody)==L"newer draft during comparison",
+          "the writer compares old bytes, preserves the lazy reader on timing changes and keeps newer edits");
+    setText(gBody,toWide(item->body));saveEditor();
+    caseTab->responseBody=ResponseBody("on disk");
+    updateDirtyStatus();
+    check(loads==2 && tabDirty(*caseTab),"dirty indicators never read a pending SQLite response");
+    SendMessageW(gSave,BM_CLICK,0,0);
+    check(finishSave() && cases.empty() && loads==3 && readerThread!=uiThread &&
+          caseTab->responseBody.sameSnapshot(savedReader) && !tabDirty(*caseTab) &&
+          !item->responseBody.residentBytes() && !caseTab->responseBody.residentBytes(),
+          "saving an exact replay reuses the original reader without updating SQLite");
+    reject=true;
+    caseTab->responseBody=ResponseBody("on disk");
+    caseTab->responseSummary=L"200 OK    81 ms";
+    SendMessageW(gSave,BM_CLICK,0,0);
+    check(!finishSave() && item->responseSummary=="200 OK    73 ms" &&
+          gSavedContent.cases.at(item->id).responseBody.sameSnapshot(savedReader) &&
+          caseTab->responseBody.residentBytes()>0 && tabDirty(*caseTab),
+          "a failed background write leaves the submitted response in the draft");
+    reject=false;
+    SendMessageW(gSave,BM_CLICK,0,0);
+    check(finishSave() && item->responseSummary=="200 OK    81 ms" &&
+          caseTab->responseBody.sameSnapshot(savedReader) && !tabDirty(*caseTab),
+          "retry releases the draft body only after a successful commit");
+
+    int duplicateReads=0;
+    gServices.storedResponse=[&](const string&){
+        return ResponseBody::deferred([&](string& raw,string&){
+            ++duplicateReads;raw="updated response";return true;
+        });
+    };
+    caseTab->responseBody=ResponseBody("updated response");
+    SendMessageW(gSave,BM_CLICK,0,0);
+    openRequest(request);
+    duplicateSelectedTab();
+    auto* duplicate=selectedTab()->request;
+    const auto duplicateIndex=gSelectedTab;
+    check(!gPendingSave && duplicate!=request && duplicate->cases.size()==1 &&
+          duplicate->cases[0]->responseBody.pending() && !duplicateReads &&
+          duplicate->cases[0]->responseBody.sameSnapshot(item->responseBody) &&
+          !item->responseBody.sameSnapshot(savedReader),
+          "Ctrl+D uses the latest committed case snapshot without reading its response");
+    openRequest(duplicate,duplicate->cases[0].get());
+    check(duplicateReads==1 && responseText()==L"updated response" &&
+          duplicate->cases[0]->responseBody.pending() && item->responseBody.pending(),
+          "opening a duplicated case resolves only its view and leaves both models deferred");
+    closeChoice=IDNO;
+    closeTab(duplicateIndex);
+    openRequest(request,item);
+    check(!workspaceDirty(),"discarding the duplicate and its case does not change the original");
     gServices.storedResponse=oldReader;
+    loads=0;
     selectedTab()->responseBody=ResponseBody::deferred([&](string& raw,string& pretty){
-        if(++loads==2)return false;
+        if(++loads==1)return false;
         raw.assign(3*1024*1024,'r');pretty.assign(1536*1024,'p');return true;
     });
     showResponsePage();
     check(responseText().find(L"无法读取")!=wstring::npos && !gResponseView.owner.lock(),
           "an unavailable response shows a retryable message rather than stale data");
     showResponsePage();
-    check(gResponseView.body.residentBytes()>4*1024*1024 && loads==3,
+    check(gResponseView.body.residentBytes()>4*1024*1024 && loads==2,
           "retry loads the same deferred revision after a transient failure");
     selectedTab()->responseBody=item->responseBody;
     openRequest(second);
@@ -1433,11 +1659,21 @@ static void testScopedSaving(ApiRequest* request, ApiRequest* second, ApiRequest
           "an oversized pair of raw and formatted bodies is never kept in the spare view");
     auto parent=selectedTab();
     const auto count=second->cases.size();
+    parent->responseRequest=std::make_unique<RequestSnapshot>(snapshotCurrent());
     parent->responseSummary=L"200 OK";
     parent->responseBody=ResponseBody("saved response");
+    parent->responseHeaders={{true,"X-Result","original"}};
+    showPendingRequest(*parent);
+    auto captured=captureCaseDraft(*parent,matchesResponse(*parent,snapshotCurrent()));
+    // A different request completes while the user is naming the original case.
+    finish(parent,true,false,201);
     reject=true;
-    saveCaseDraft(parent,L"retry draft",true);
+    saveCaseDraft(parent,L"retry draft",std::move(captured));
     auto draft=selectedTab()->requestCase;
+    check(parent->statusCode==201 && draft && draft->url==second->url && draft->responseSummary=="200 OK" &&
+          draft->responseBody.raw()=="saved response" && draft->responseHeaders.size()==1 &&
+          draft->responseHeaders.front().value=="original",
+          "Save Case keeps the response matched before a new result arrived during naming");
     check(draft && tabDirty(*selectedTab()) && second->cases.size()==count+1 &&
           draft->name=="retry draft" && draft->responseBody.raw()=="saved response" && gSaveFailed,
           "failed Save Case opens an unsaved case with its name and response intact");
@@ -1445,7 +1681,7 @@ static void testScopedSaving(ApiRequest* request, ApiRequest* second, ApiRequest
     check(draft && saveNow() && !tabDirty(*selectedTab()) && second->cases.size()==count+1 &&
           gSavedContent.cases.count(draft->id),"Save retries the original case ID without creating a duplicate");
     openRequest(second);reject=true;
-    saveCaseDraft(parent,L"discard draft",false);
+    saveCaseDraft(parent,L"discard draft",captureCaseDraft(*parent,false));
     closeChoice=IDNO;closeTab(gSelectedTab);
     check(second->cases.size()==count+1,"discard removes only the failed case draft");
     reject=false;gSaveFailed=false;
@@ -1469,6 +1705,7 @@ static void runControllerTests() {
     check(!workspaceDirty(),"fixture starts clean");
     runSidebarSearchTests();
     runTreeExpansionTests(request,second);
+    runTabBodyRetentionTests(request,second);
     runTreeDiscardRedrawTests(request);
     runRequestTabTests(request,second);
     runEntryTableTests(request);
@@ -1725,7 +1962,13 @@ int main(int argc,char** argv) {
     const string mode=argv[1];
     WorkspaceStore workspace(testDataPath);
     HANDLE locked=INVALID_HANDLE_VALUE;
-    if(mode!="--test"){
+    int startupBodyWrites = 0;
+    if(mode=="--test"){
+        gServices.loadData = [&](AppData& data) {
+            SetWindowSubclass(gBody, observeEditorWrites, 72, (DWORD_PTR)&startupBodyWrites);
+            return loadTestData(data);
+        };
+    }else{
         AppData fixture;loadTestData(fixture);
         if(mode=="--recover"){
             check(saveAppDataToPath(fixture,testDataPath+L".bak.1"),"recovery fixture has a usable backup");
@@ -1747,6 +1990,10 @@ int main(int argc,char** argv) {
     HWND window=CreateWindowW(wc.lpszClassName,L"FeatherApi tests",WS_OVERLAPPEDWINDOW,0,0,1280,820,nullptr,nullptr,gInstance,nullptr);
     if(locked!=INVALID_HANDLE_VALUE)CloseHandle(locked);
     check(window!=nullptr,"test window creates with isolated data");
+    if(window && mode=="--test"){
+        RemoveWindowSubclass(gBody, observeEditorWrites, 72);
+        check(startupBodyWrites == 1, "startup loads the first request body once");
+    }
     if(window){if(mode=="--test")runControllerTests();else testWorkspaceWindow(mode,window);}
     if(gRichEditModule){FreeLibrary(gRichEditModule);gRichEditModule=nullptr;}
     CoUninitialize();std::cout<<failures<<" failure(s)\n";return failures?1:0;

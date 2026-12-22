@@ -47,32 +47,66 @@ class Parser {
 public:
     explicit Parser(const string& source) : source_(source) {}
     bool parse(Json& output) { skip(); if(!value(output))return false; skip(); return position_==source_.size(); }
+    // Optional reserve estimate for a two-space indented response. String
+    // escapes can shrink during normalization, so this is an upper bound.
+    struct Layout {
+        size_t tokenBytes = 0;
+        size_t spaces = 0;
+        size_t newlines = 0;
+        void newline(size_t depth) {
+            ++newlines;
+            spaces += 2 * depth;
+        }
+    };
     // The editor checks syntax without using the parsed values. Keep only
     // unmatched delimiters, reusing the DOM parser's scalar and key rules.
     // Deeply nested text does not consume one native stack frame per level.
-    bool validate() {
+    bool validate(Layout* layout = nullptr) {
         std::vector<char> ends;
-        auto key = [&] { return ends.back() != '}' || (quoted(nullptr) && take(':')); };
+        auto key = [&] {
+            if (ends.back() != '}') return true;
+            skip();
+            const auto start = position_;
+            if (!quoted(nullptr)) return false;
+            if (layout) {
+                layout->tokenBytes += position_ - start + 1; // key and colon
+                ++layout->spaces;
+            }
+            return take(':');
+        };
         for (;;) {
             skip();
             if (position_ == source_.size()) return false;
             const char c = source_[position_];
             if (c == '{' || c == '[') {
                 ++position_;
+                if (layout) layout->tokenBytes += 2;
                 const char end = c == '{' ? '}' : ']';
                 if (!take(end)) {
                     ends.push_back(end);
+                    if (layout) layout->newline(ends.size());
                     if (!key()) return false;
                     continue;
                 }
-            } else if (!scalar(c, nullptr)) return false;
+            } else {
+                const auto start = position_;
+                if (!scalar(c, nullptr)) return false;
+                if (layout) layout->tokenBytes += position_ - start;
+            }
 
-            while (!ends.empty() && take(ends.back())) ends.pop_back();
+            while (!ends.empty() && take(ends.back())) {
+                ends.pop_back();
+                if (layout) layout->newline(ends.size());
+            }
             if (ends.empty()) {
                 skip();
                 return position_ == source_.size();
             }
             if (!take(',') || !key()) return false;
+            if (layout) {
+                ++layout->tokenBytes;
+                layout->newline(ends.size());
+            }
         }
     }
     size_t errorPosition() const { return position_; }

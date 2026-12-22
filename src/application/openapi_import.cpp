@@ -81,23 +81,35 @@ string folded(string value) {
     return value;
 }
 
-void appendParameters(const Json& root,const Json* parameters,RequestContent& request) {
-    if(!parameters||!parameters->array())return;
-    for(const auto& unresolved:*parameters->array()){
-        const Json* parameter=resolveRef(root,&unresolved);
-        if(!parameter)continue;
-        const auto where=getText(*parameter,"in"),key=getText(*parameter,"name");
-        if(key.empty())continue;
-        if(equalsIgnoreCase(where,"body")){
-            request.bodyType="JSON";
-            string sample;
-            if(auto example=parameter->get("example"))sample=jsonText(*example);
-            else if(auto schema=parameter->get("schema"))sample=jsonText(sampleFromSchema(root,schema));
-            request.body=sample.empty()?"{}":std::move(sample);
-        }else if(equalsIgnoreCase(where,"query")||equalsIgnoreCase(where,"header")){
-            auto& entries=equalsIgnoreCase(where,"query")?request.query:request.headers;
-            entries.push_back({true,key,parameterValue(root,*parameter),parameterType(root,*parameter),
-                               parameterDescription(root,*parameter)});
+void readParameters(const Json& root,const Json* pathParameters,const Json* operationParameters,
+                    RequestContent& request) {
+    if(!pathParameters&&!operationParameters)return;
+    // Operation parameters replace inherited entries in place. Only HTTP header
+    // names are case-insensitive, and each location has its own namespace.
+    std::unordered_map<string,size_t> queryPositions,headerPositions;
+    for(const auto* parameters:{pathParameters,operationParameters}){
+        if(!parameters||!parameters->array())continue;
+        for(const auto& unresolved:*parameters->array()){
+            const Json* parameter=resolveRef(root,&unresolved);
+            if(!parameter)continue;
+            const auto where=getText(*parameter,"in"),key=getText(*parameter,"name");
+            if(key.empty())continue;
+            if(equalsIgnoreCase(where,"body")){
+                request.bodyType="JSON";
+                string sample;
+                if(auto example=parameter->get("example"))sample=jsonText(*example);
+                else if(auto schema=parameter->get("schema"))sample=jsonText(sampleFromSchema(root,schema));
+                request.body=sample.empty()?"{}":std::move(sample);
+                continue;
+            }
+            const bool query=equalsIgnoreCase(where,"query");
+            if(!query&&!equalsIgnoreCase(where,"header"))continue;
+            auto& entries=query?request.query:request.headers;
+            auto& positions=query?queryPositions:headerPositions;
+            const auto [position,added]=positions.try_emplace(query?key:folded(key),entries.size());
+            if(added)entries.emplace_back();
+            entries[position->second]={true,key,parameterValue(root,*parameter),parameterType(root,*parameter),
+                                       parameterDescription(root,*parameter)};
         }
     }
 }
@@ -258,8 +270,7 @@ bool prepareOpenApiImport(const string& document,OpenApiImportPlan& plan,wstring
             const auto fallback=request.method+" "+path.first;
             request.name=trimText(getText(*operation,"summary",getText(*operation,"operationId",getText(*operation,"description",fallback))));
             if(request.name.empty())request.name=fallback;
-            appendParameters(root,parameters,request);
-            appendParameters(root,operation->get("parameters"),request);
+            readParameters(root,parameters,operation->get("parameters"),request);
             if(openApi)readRequestBody(root,*operation,request);
         }
     }

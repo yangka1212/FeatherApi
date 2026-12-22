@@ -107,6 +107,43 @@ void changedCaseFields() {
     verify(true, true, true, "metadata and both response columns may change together");
 }
 
+void deferredComparison() {
+    AppData data;
+    auto& request = add(add(data.folders, "root").requests, "request");
+    auto& replay = add(request.cases, "replay");
+    auto& edit = add(request.cases, "edit");
+    auto& rename = add(request.cases, "rename");
+    auto& missing = add(request.cases, "missing");
+    int reads = 0;
+    const auto response = ResponseBody::deferred([&](std::string& raw, std::string& pretty) {
+        ++reads;
+        raw = "body";
+        pretty = "formatted";
+        return true;
+    });
+    replay.responseBody = edit.responseBody = rename.responseBody = response;
+    missing.responseBody = ResponseBody::deferred([&](std::string&, std::string&) {
+        ++reads;
+        return false;
+    });
+    auto saved = WorkspaceContent::from(data);
+    replay.responseBody = ResponseBody("body", "formatted");
+    edit.responseBody = ResponseBody("new", "formatted");
+    rename.name = "new name";
+    missing.responseBody = ResponseBody("replacement");
+    auto plan = prepareSave(data, saved, {true, {}, {}});
+    check(!reads && plan.candidates.size() == 4 && !plan.empty(),
+          "preparing a save captures response snapshots without fetching any bytes");
+    plan.compareResponses();
+    const auto& changes = plan.delta.cases;
+    check(reads == 3 && changes.size() == 3 && changes[0].row == &edit &&
+          !changes[0].payload && changes[0].raw && !changes[0].pretty &&
+          changes[1].row == &rename && changes[1].payload && !changes[1].raw && !changes[1].pretty &&
+          changes[2].row == &missing && changes[2].raw && changes[2].pretty &&
+          saved.cases.at(edit.id).responseBody.pending(),
+          "comparison filters exact replays, skips shared readers and keeps stale writes version checked");
+}
+
 void newParentsAndClones() {
     AppData data;
     auto& root = add(data.folders, "root");
@@ -167,6 +204,7 @@ int main() {
     try {
         individualSaves();
         changedCaseFields();
+        deferredComparison();
         newParentsAndClones();
         structuralSaves();
     } catch (const std::exception& e) {

@@ -72,6 +72,8 @@ constexpr UINT_PTR RESPONSE_FIND_TIMER=8;
 constexpr UINT_PTR SAVE_CHECK_TIMER=9;
 constexpr size_t STYLE_LIMIT=32*1024;
 constexpr size_t FIND_DELAY_THRESHOLD=256*1024;
+constexpr size_t RESPONSE_CHUNK=128*1024; // UTF-16 code units per idle pass
+constexpr size_t RESPONSE_EDIT_LIMIT=2*JsonExpandedByteLimit; // includes CRLF expansion
 wstring gRenderedSearch;
 bool gSearchComposing=false;
 enum class JsonCheck { None, Send, Format, Compress };
@@ -171,11 +173,17 @@ struct ResponseView {
     ResponseBody source,body;
     ResponseSearch search;
     std::optional<bool> validJson;
-    bool raw=false;
+    wstring pendingText;
+    size_t rendered=0;
+    bool raw=false,plain=false;
     bool matches(const std::shared_ptr<TabState>& tab) const {
-        return owner.lock()==tab && raw==tab->rawView && source.sameSnapshot(tab->responseBody);
+        return owner.lock()==tab && source.sameSnapshot(tab->responseBody) &&
+               (raw==tab->rawView || (plain && !body.hasFormatting()));
     }
     size_t bytes() const { return (raw ? body.raw() : body.formatted()).size(); }
+    bool fitsTabCache() const {
+        return bytes()<=2*1024*1024 && body.residentBytes()<=4*1024*1024;
+    }
 };
 ResponseView gResponseView, gCachedView;
 ResponseSearch& gResponseSearch=gResponseView.search;
@@ -227,6 +235,7 @@ void setValidationText(const wstring& value){setText(gValidation,value);setVisib
 std::shared_ptr<TabState> selectedTab(){return gSelectedTab>=0&&gSelectedTab<(int)gTabs.size()?gTabs[(size_t)gSelectedTab]:nullptr;}
 void retireTab(const std::shared_ptr<TabState>& tab) {
     if(gCachedView.owner.lock()==tab)dropCachedView();
+    if(gResponseView.owner.lock()==tab)gResponseView={};
     tab->cancelNow();
     if(tab->worker.joinable()){
         gRetiredTabs.push_back(tab);
@@ -283,8 +292,13 @@ bool tabDirty(const TabState& tab) {
         const auto found = gSavedContent.cases.find(tab.requestCase->id);
         if (found == gSavedContent.cases.end()) return true;
         const auto& saved = found->second;
-        return !saved.request.matches(*tab.caseSnapshot) || saved.summary != toUtf8(tab.responseSummary) ||
-               !sameEntries(saved.headers, tab.responseHeaders) || !(saved.responseBody == tab.responseBody);
+        if (!saved.request.matches(*tab.caseSnapshot) || saved.summary != toUtf8(tab.responseSummary) ||
+            !sameEntries(saved.headers, tab.responseHeaders)) return true;
+        // A fresh response stays dirty until the save compares it. Never
+        // open SQLite from a tab refresh just to check for identical bytes.
+        if (saved.responseBody.sameSnapshot(tab.responseBody)) return false;
+        return saved.responseBody.pending() || tab.responseBody.pending() ||
+               !(saved.responseBody == tab.responseBody);
     }
     const auto found = gSavedContent.requests.find(tab.request->id);
     return found == gSavedContent.requests.end() || !found->second.matches(*tab.request);
@@ -1809,12 +1823,12 @@ struct SaveJob {
     AppData layout;
     std::vector<std::unique_ptr<ApiRequest>> requests;
     std::vector<std::unique_ptr<ApiRequestCase>> cases;
-    SaveDelta delta;
+    SavePlan plan;
     std::weak_ptr<TabState> owner;
     std::future<WorkspaceSave> work;
 
-    SaveJob(SaveSelection selected, SaveDelta changes)
-        :selection(std::move(selected)),delta(std::move(changes)),owner(selectedTab()){
+    SaveJob(SaveSelection selected, SavePlan changes)
+        :selection(std::move(selected)),plan(std::move(changes)),owner(selectedTab()){
         layout.sidebarWidth=gData.sidebarWidth;
         layout.requestPanelHeight=gData.requestPanelHeight;
         layout.requestPanelHeightManual=gData.requestPanelHeightManual;
@@ -1828,35 +1842,40 @@ struct SaveJob {
             for(const auto& child:source.children)self(self,*child);
         };
         for(const auto& root:gData.folders)capture(capture,*root);
-        for(auto& row:delta.requests){
+        for(auto& row:plan.delta.requests){
             auto copy=std::make_unique<ApiRequest>();
             copy->id=row->id;
             RequestContent::from(*row).apply(*copy);
             row=copy.get();
             requests.push_back(std::move(copy));
         }
-        for(auto& change:delta.cases){
-            cases.push_back(std::make_unique<ApiRequestCase>(*change.row));
-            change.row=cases.back().get();
+        for(auto& candidate:plan.candidates){
+            cases.push_back(std::make_unique<ApiRequestCase>(*candidate.row));
+            candidate.row=cases.back().get();
         }
     }
 };
 std::unique_ptr<SaveJob> gPendingSave;
 
-void acceptCommittedRows(const SaveDelta& delta){
-    acceptSave(gSavedContent,delta);
-    if(delta.cases.empty())return;
-    std::unordered_map<string,const CaseChange*> written;
-    for(const auto& change:delta.cases)written.emplace(change.row->id,&change);
+void acceptCommittedRows(const SavePlan& plan){
+    acceptSave(gSavedContent,plan.delta);
+    if(plan.candidates.empty())return;
+    if(gServices.storedResponse){
+        for(const auto& change:plan.delta.cases)if(change.raw || change.pretty){
+            const auto& id=change.row->id;
+            gSavedContent.cases.at(id).responseBody=gServices.storedResponse(id);
+        }
+    }
+    // Even an exact replay filtered out of the SQL update must release its
+    // fresh bytes and share the existing reader again.
+    std::unordered_map<string,const ApiRequestCase*> submittedRows;
+    for(const auto& candidate:plan.candidates)submittedRows.emplace(candidate.row->id,candidate.row);
     const auto visit=[&](const auto& self,ApiFolder& folder)->void{
         for(auto& request:folder.requests)for(auto& item:request->cases){
-            const auto found=written.find(item->id);
-            if(found==written.end())continue;
-            const auto& change=*found->second;
-            const auto submitted=change.row->responseBody;
-            auto& baseline=gSavedContent.cases.at(item->id);
-            if(gServices.storedResponse && (change.raw || change.pretty))
-                baseline.responseBody=gServices.storedResponse(item->id);
+            const auto found=submittedRows.find(item->id);
+            if(found==submittedRows.end())continue;
+            const auto submitted=found->second->responseBody;
+            const auto& baseline=gSavedContent.cases.at(item->id);
             // The tab owns subsequent edits. Never replace a newer HTTP
             // result or a rename made after the save snapshot was taken.
             auto name=item->name;
@@ -1911,7 +1930,7 @@ bool finishSave(bool wait=true){
     auto job=std::move(gPendingSave);
     auto result=WorkspaceSave::Failed;
     try {result=job->work.get();}catch(const std::exception&){}
-    if(result==WorkspaceSave::Saved)acceptCommittedRows(job->delta);
+    if(result==WorkspaceSave::Saved)acceptCommittedRows(job->plan);
     return reportSave(result,job->selection,true,TreeUpdate::Repaint,job->owner.lock());
 }
 bool saveSelection(SaveSelection selection,bool feedback,TreeUpdate treeUpdate=TreeUpdate::Repaint,bool background=false){
@@ -1920,13 +1939,14 @@ bool saveSelection(SaveSelection selection,bool feedback,TreeUpdate treeUpdate=T
     if(gCellEditor)commitCellEditor();saveEditor();syncVisibleFolderExpansionState();
     if(!gServices.saveChanges)selection.all=true;
     auto drafts=stageCases(selection);
-    auto delta=planSave(gData,gSavedContent,selection);
-    if(background && gServices.saveChanges && !delta.empty()){
-        auto job=std::make_unique<SaveJob>(std::move(selection),std::move(delta));
+    auto plan=prepareSave(gData,gSavedContent,selection);
+    if(background && gServices.saveChanges && !plan.empty()){
+        auto job=std::make_unique<SaveJob>(std::move(selection),std::move(plan));
         unstageCases(drafts);
         try{
             job->work=std::async(std::launch::async,[snapshot=job.get(),save=gServices.saveChanges]{
-                return save(snapshot->layout,snapshot->delta);
+                snapshot->plan.compareResponses();
+                return save(snapshot->layout,snapshot->plan.delta);
             });
         }catch(const std::exception&){
             return reportSave(WorkspaceSave::Failed,job->selection,false,treeUpdate,job->owner.lock());
@@ -1938,8 +1958,9 @@ bool saveSelection(SaveSelection selection,bool feedback,TreeUpdate treeUpdate=T
         return true;
     }
     // Closing, importing and Save Case require the result before proceeding.
-    const auto result=gServices.saveChanges?gServices.saveChanges(gData,delta):gServices.saveData(gData);
-    if(result==WorkspaceSave::Saved)acceptCommittedRows(delta);
+    plan.compareResponses();
+    const auto result=gServices.saveChanges?gServices.saveChanges(gData,plan.delta):gServices.saveData(gData);
+    if(result==WorkspaceSave::Saved)acceptCommittedRows(plan);
     else unstageCases(drafts);
     return reportSave(result,selection,feedback,treeUpdate,selectedTab());
 }
@@ -2051,11 +2072,56 @@ void clearRenderedResponse() {
     gResponseView={};
     dropCachedView();
 }
-void displayResponse(const wstring& value,bool pretty) {
-    SendMessageW(gResponseBody,WM_SETREDRAW,FALSE,0);setText(gResponseBody,value);
+// Never divide a CRLF or a UTF-16 surrogate pair between native insertions.
+size_t responseChunkEnd(const wstring& text,size_t start) {
+    size_t end=std::min(text.size(),start+RESPONSE_CHUNK);
+    if(end<text.size() && ((text[end-1]==L'\r' && text[end]==L'\n') ||
+        (text[end-1]>=0xd800 && text[end-1]<=0xdbff)))++end;
+    return end;
+}
+void appendResponseChunk(bool finish=false) {
+    auto& view=gResponseView;
+    if(view.pendingText.empty())return;
+    // Native notifications during insertion must not start a second append.
+    wstring text;
+    text.swap(view.pendingText);
+    const size_t end=finish ? text.size() : responseChunkEnd(text,view.rendered);
+    const auto chunk=std::wstring_view(text).substr(view.rendered,end-view.rendered);
+    if(!codeEditor::appendResponseText(gResponseBody,chunk)){
+        // Older Rich Edit implementations may not provide a TOM range.
+        DWORD from=0,to=0;
+        POINT scroll{};
+        SendMessageW(gResponseBody,EM_GETSEL,(WPARAM)&from,(LPARAM)&to);
+        SendMessageW(gResponseBody,EM_GETSCROLLPOS,0,(LPARAM)&scroll);
+        setText(gResponseBody,text);
+        SendMessageW(gResponseBody,EM_SETSEL,from,to);
+        SendMessageW(gResponseBody,EM_SETSCROLLPOS,0,(LPARAM)&scroll);
+    }else if(end<text.size()){
+        view.pendingText=std::move(text);
+        view.rendered=end;
+        return;
+    }
+    view.rendered=0;
+}
+void displayResponse(wstring value,bool pretty,bool progressive=false) {
+    gResponseView.plain=!gRichEditModule || value.size()>STYLE_LIMIT;
+    SendMessageW(gResponseBody,WM_SETREDRAW,FALSE,0);
+    // Embedded NUL and CRCRLF have special native replacement semantics.
+    // Keep a single WM_SETTEXT for those and for oversized imported cases.
+    if(gRichEditModule && progressive && value.size()>2*RESPONSE_CHUNK &&
+       value.size()<=RESPONSE_EDIT_LIMIT &&
+       value.find(L'\0')==wstring::npos && value.find(L"\r\r\n")==wstring::npos){
+        const auto end=responseChunkEnd(value,0);
+        const wchar_t next=value[end];
+        value[end]=L'\0';
+        setText(gResponseBody,value);
+        value[end]=next;
+        gResponseView.rendered=end;
+        gResponseView.pendingText=std::move(value);
+    }else setText(gResponseBody,value);
     // Rich Edit reflows the document for each formatted range. Keep the full
     // text and indentation, but avoid formatting passes on large responses.
-    if (gRichEditModule && value.size() <= STYLE_LIMIT) {
+    if (!gResponseView.plain) {
         const bool highlight = pretty && highlightJson(value);
         codeEditor::style(gResponseBody, highlight, COLOR_PRIMARY);
     }
@@ -2083,19 +2149,31 @@ void updateResponseSummary() {
 void showResponsePage() {
     auto tab=selectedTab();if(!tab)return;
     cancelPendingFind();
+    // Only two modes of the same active response can share the larger
+    // cache budget. A hidden, unfinished document has no idle work to do.
+    if(gCachedEditor && (gCachedView.owner.lock()==tab ? !gCachedView.source.sameSnapshot(tab->responseBody)
+                                                       : !gCachedView.fitsTabCache()))dropCachedView();
+    if(gResponsePage!=0 && !gResponseView.pendingText.empty() && !gResponseView.matches(tab))gResponseView={};
     // Switching between raw and formatted representations uses the same bytes.
     auto body=tab->responseBody;
     if(gResponseView.source.sameSnapshot(body))body=gResponseView.body;
+    else if(gCachedView.source.sameSnapshot(body))body=gCachedView.body;
     // Keep at most one previous large editor, including its search index.
     // Headers never need to evict the currently rendered document.
     if(gResponsePage==0 && !gResponseView.matches(tab)){
         const auto previous=gResponseView.owner.lock();
-        const bool cacheable=previous && previous!=tab &&
+        const bool switchingMode=previous==tab && gResponseView.source.sameSnapshot(tab->responseBody);
+        const bool cacheable=previous && gResponseView.pendingText.empty() &&
             std::find(gTabs.begin(),gTabs.end(),previous)!=gTabs.end() &&
-            gResponseView.bytes()>STYLE_LIMIT && gResponseView.bytes()<=2*1024*1024 &&
-            gResponseView.body.residentBytes()<=4*1024*1024;
+            gResponseView.bytes()>STYLE_LIMIT &&
+            (switchingMode ? gResponseView.bytes()<=4*1024*1024 : previous!=tab && gResponseView.fitsTabCache());
         if(cacheable && !gCachedEditor)gCachedEditor=createResponseEditor(IDC_CACHED_RESPONSE);
         if(gCachedEditor && (cacheable || gCachedView.matches(tab))){
+            if(switchingMode && gResponseFindVisible){
+                // Both modes share a query, but their match offsets differ.
+                gResponseSearch.search(gResponseBody,gRichEditModule!=nullptr,{});
+                if(gRichEditModule)gResponseSearch.paint(gResponseBody,0,wstring::npos);
+            }
             setVisible(gResponseBody,false);
             std::swap(gResponseBody,gCachedEditor);
             std::swap(gResponseView,gCachedView);
@@ -2113,7 +2191,10 @@ void showResponsePage() {
     if(gResponsePage==0){
         if(!reuse){
             if(body.load()){
-                displayResponse(toWide(tab->rawView ? body.raw() : body.formatted()), !tab->rawView);
+                const bool fromStart=!tab->selectionStart && !tab->selectionEnd &&
+                    !tab->responseScroll.x && !tab->responseScroll.y &&
+                    (!gResponseFindVisible || gResponseFindQuery.empty());
+                displayResponse(toWide(tab->rawView ? body.raw() : body.formatted()), !tab->rawView,fromStart);
                 gResponseView.owner=tab;
                 gResponseView.source=tab->responseBody;
                 gResponseView.body=std::move(body);
@@ -2169,8 +2250,26 @@ void loadEditor() {
     showEditorPage();showResponsePage();gDisplayedTab=tab;gLoadingEditor=false;
     setText(gCancel,tab->cancel?L"正在取消":L"取消");EnableWindow(gCancel,!tab->cancel);
 }
+// Callers have already captured the previous view. Removing an earlier tab can
+// change the selected index without changing the editor or its undo history.
+void refreshTabSelection() {
+    const auto tab = selectedTab();
+    refreshRequestTabs();
+    if (!tab || tab != gDisplayedTab.lock()) {
+        gDisplayedTab.reset();
+        for (int& row : gSelectedEntryRows) row = -1;
+        loadEditor();
+    }
+    selectTreeTab(tab);
+}
 void openRequest(ApiRequest* request,ApiRequestCase* requestCase=nullptr) {
-    commitCellEditor();saveEditor();captureView();for(size_t i=0;i<gTabs.size();++i)if(gTabs[i]->request==request&&gTabs[i]->requestCase==requestCase){if(gSelectedTab!=(int)i)for(int& row:gSelectedEntryRows)row=-1;gSelectedTab=(int)i;refreshRequestTabs();loadEditor();selectTreeTab(gTabs[i]);return;}
+    commitCellEditor();saveEditor();captureView();
+    for (size_t i = 0; i < gTabs.size(); ++i) {
+        if (gTabs[i]->request != request || gTabs[i]->requestCase != requestCase) continue;
+        gSelectedTab = (int)i;
+        refreshTabSelection();
+        return;
+    }
     auto tab=std::make_shared<TabState>();tab->request=request;tab->requestCase=requestCase;
     if(requestCase){
         tab->caseSnapshot=std::make_unique<ApiRequest>();tab->caseSnapshot->id=request->id;tab->caseSnapshot->name=requestCase->name;tab->caseSnapshot->method=requestCase->method;tab->caseSnapshot->url=requestCase->url;
@@ -2181,7 +2280,8 @@ void openRequest(ApiRequest* request,ApiRequestCase* requestCase=nullptr) {
         tab->responseSummary = tab->summary;
         tab->statusCode = (unsigned)wcstoul(tab->summary.c_str(), nullptr, 10);
     }
-    gTabs.push_back(tab);for(int& row:gSelectedEntryRows)row=-1;gSelectedTab=(int)gTabs.size()-1;gSelectedFolder=findFolderForRequest(request);refreshRequestTabs();loadEditor();selectTreeTab(tab);
+    gTabs.push_back(tab);gSelectedTab=(int)gTabs.size()-1;gSelectedFolder=findFolderForRequest(request);
+    refreshTabSelection();
 }
 // Delete operations already have their own explicit confirmation.
 void closeTab(int index,bool confirm) {
@@ -2190,7 +2290,7 @@ void closeTab(int index,bool confirm) {
     commitCellEditor();saveEditor();captureView();
     auto tab=gTabs[(size_t)index];retireTab(tab);
     gSelectedTab=tabSelectionAfterClose(gSelectedTab,index,(int)gTabs.size());gTabs.erase(gTabs.begin()+index);
-    refreshRequestTabs();loadEditor();selectTreeTab(selectedTab());
+    refreshTabSelection();
 }
 void closeTabRange(int contextIndex,int command) {
     finishSave();
@@ -2245,10 +2345,9 @@ void closeTabRange(int contextIndex,int command) {
     }
     auto found=std::find(gTabs.begin(),gTabs.end(),previous);
     gSelectedTab=found!=gTabs.end()?(int)std::distance(gTabs.begin(),found):gTabs.empty()?-1:std::min(contextIndex,(int)gTabs.size()-1);
-    gDisplayedTab.reset();for(int& row:gSelectedEntryRows)row=-1;
     // Closing tabs alone leaves the catalog intact. Only discarded edits need a tree refresh.
     if(treeChanged)rebuildTree();
-    refreshRequestTabs();loadEditor();selectTreeTab(selectedTab());updateDirtyStatus();
+    refreshTabSelection();updateDirtyStatus();
 }
 
 void addFolder(ApiFolder* parent) {
@@ -2322,14 +2421,18 @@ void deleteFolder(ApiFolder* folder) {
     if(!gSelectedFolder)gSelectedFolder=gData.folders.front().get();rebuildTree();selectTreeValue(NodeRef::Kind::Folder,gSelectedFolder);setSaveStatus(L"未保存");
 }
 void duplicateRequest(ApiRequest* request) {
+    // A background save may be replacing this request's response readers.
+    // Other saves can continue while we duplicate the current snapshots.
+    if(gPendingSave && !request->cases.empty() && !gPendingSave->plan.candidates.empty()){
+        const auto& saving=gPendingSave->selection;
+        if(saving.all || saving.requests.count(request->id) ||
+           std::any_of(request->cases.begin(),request->cases.end(),
+               [&](const auto& item){return saving.cases.count(item->id)!=0;}))finishSave();
+    }
     // The tree context menu can duplicate the active request directly.
     if (auto tab = selectedTab(); tab && tab->request == request && !tab->requestCase)
         syncBodyDraft(*tab, !gRichEditModule);
     auto folder=findFolderForRequest(request);if(!folder)return;auto copy=cloneRequest(*request);
-    if(!copy){
-        MessageBoxW(gWindow,L"无法读取用例响应，复制已取消。请重试或重新打开工作区。",L"复制接口",MB_OK|MB_ICONWARNING);
-        return;
-    }
     ApiRequest* pointer=copy.get();auto position=std::find_if(folder->requests.begin(),folder->requests.end(),[&](const auto& item){return item.get()==request;});
     folder->requests.insert(position==folder->requests.end()?folder->requests.end():position+1,std::move(copy));rebuildTree();openRequest(pointer);setSaveStatus(L"未保存");
 }
@@ -2777,6 +2880,14 @@ LRESULT CALLBACK responseFindPanelProc(HWND h,UINT message,WPARAM w,LPARAM l) {
 }
 LRESULT CALLBACK responseBodyProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
     if(h!=gResponseBody)return DefSubclassProc(h,message,w,l);
+    // A search index, a native Select All or an end-of-document command
+    // must see the entire document even when fired before the next idle pass.
+    if(!gResponseView.pendingText.empty() &&
+       (message==EM_GETTEXTLENGTHEX || message==EM_GETTEXTEX || message==WM_GETTEXT ||
+        message==WM_GETTEXTLENGTH || message==WM_CONTEXTMENU || message==WM_LBUTTONDBLCLK ||
+        message==WM_NCLBUTTONDOWN || (message==EM_SETSEL && l==-1) ||
+        (message==WM_KEYDOWN && (w==VK_END || (w=='A' && GetKeyState(VK_CONTROL)<0)))))
+        appendResponseChunk(true);
     if(message==WM_PAINT)paintResponseMatches();
     if(gRichEditModule&&(message==WM_SETFOCUS||message==WM_KILLFOCUS))SendMessageW(h,EM_HIDESELECTION,message==WM_KILLFOCUS&&gResponseFindVisible,0);
     if(message==WM_LBUTTONDBLCLK){
@@ -3033,15 +3144,21 @@ bool matchesResponse(const TabState& tab,const RequestSnapshot& current) {
            sameEntries(sent.query,current.query)&&sameEntries(sent.headers,current.headers)&&sameEntries(sent.formFields,current.formFields);
 }
 
-void saveCaseDraft(const std::shared_ptr<TabState>& tab,const wstring& name,bool matched) {
+// The naming dialog pumps messages. Capture the editable request and its matching
+// response together before another HTTP completion can replace either snapshot.
+std::unique_ptr<ApiRequestCase> captureCaseDraft(const TabState& tab,bool matched) {
     auto saved=std::make_unique<ApiRequestCase>();
-    RequestContent::from(*tab->request).apply(*saved);
-    saved->id=newId();saved->name=toUtf8(name);
+    RequestContent::from(*tab.request).apply(*saved);
     if(matched){
-        saved->responseSummary = toUtf8(tab->responseSummary);
-        saved->responseBody = tab->responseBody;
-        saved->responseHeaders = tab->responseHeaders;
+        saved->responseSummary = toUtf8(tab.responseSummary);
+        saved->responseBody = tab.responseBody;
+        saved->responseHeaders = tab.responseHeaders;
     }
+    return saved;
+}
+
+void saveCaseDraft(const std::shared_ptr<TabState>& tab,const wstring& name,std::unique_ptr<ApiRequestCase> saved) {
+    saved->id=newId();saved->name=toUtf8(name);
     SaveSelection selection;
     selection.cases.insert(saved->id);
     auto* draft=saved.get();
@@ -3065,8 +3182,8 @@ void saveCurrentAsCase() {
     if(!finishSave())return;
     auto tab=selectedTab();
     if(!tab||tab->requestCase)return;
-    auto current=snapshotCurrent();
-    bool matched=matchesResponse(*tab,current);
+    const bool matched=matchesResponse(*tab,snapshotCurrent());
+    auto draft=captureCaseDraft(*tab,matched);
     bool stale=!tab->responseSummary.empty()&&!matched;
     wstring suggested=L"新用例";
     if(matched&&!tab->oldResponse&&!tab->responseSummary.empty()){
@@ -3074,7 +3191,7 @@ void saveCurrentAsCase() {
     }
     wstring name;
     if(!prompt(L"保存用例",stale?L"参数已修改，本次仅保存请求。请输入用例名称：":L"请输入用例名称：",suggested,name))return;
-    saveCaseDraft(tab,name,matched);
+    saveCaseDraft(tab,name,std::move(draft));
 }
 
 void selectJsonError(const string& source,size_t offset) {
@@ -3205,7 +3322,7 @@ void moveFocus(HWND from,bool backwards) {
 void switchRequestTab(bool backwards) {
     if(gTabs.empty())return;commitCellEditor();saveEditor();captureView();
     gSelectedTab=(gSelectedTab+(backwards?-1:1)+(int)gTabs.size())%(int)gTabs.size();
-    refreshRequestTabs();loadEditor();selectTreeTab(selectedTab());
+    refreshTabSelection();
 }
 
 HWND child(const wchar_t* cls,const wchar_t* label,DWORD style,int id,DWORD ex=0) {
@@ -3329,7 +3446,9 @@ HWND createResponseEditor(int id) {
     if(!editor)return nullptr;
     setVisible(editor,false);
     applyFont(editor,gCodeFont);
-    SendMessageW(editor,EM_SETLIMITTEXT,5*1024*1024,0);
+    // The formatted response can exceed the 5 MiB network limit after
+    // indentation and Windows line endings. Appends respect the edit limit.
+    SendMessageW(editor,EM_SETLIMITTEXT,RESPONSE_EDIT_LIMIT,0);
     SetWindowSubclass(editor,responseBodyProc,7,0);
     attachFlatSurface(editor);
     if(gRichEditModule){
@@ -3583,7 +3702,7 @@ void loadWorkspace() {
     }
     gSavedContent=WorkspaceContent::from(gData);
     rebuildTree();
-    for(auto& folder:gData.folders)if(auto request=firstRequestIn(*folder)){openRequest(request);break;}
+    for(auto& folder:gData.folders)if(auto request=firstRequestIn(*folder)){openRequest(request);return;}
     refreshRequestTabs();loadEditor();
 }
 
@@ -3872,11 +3991,23 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         // Closed/deleted requests can still finish asynchronously; their model pointers are no longer valid.
         if(std::find(gTabs.begin(),gTabs.end(),tab)==gTabs.end())return 0;
         if(gClosingPrompt){gDeferredCompletions.emplace_back(WM_HTTP_DONE,(WPARAM)completion.release());return 0;}
+        // Cancellation may arrive while the worker formats the body or its result is queued.
+        if(tab->cancel.load()){
+            result.cancelled=true;
+            result.transportSuccess=false;
+        }
         if(selectedTab()==tab)captureView();
         tab->jsonCheck=JsonCheck::None;tab->validation.clear();tab->sending=false;InvalidateRect(gRequestTabs,nullptr,FALSE);
         if(result.transportSuccess){
-            if(gCachedView.owner.lock()==tab)dropCachedView();
             tab->responseBody = ResponseBody(std::move(result.rawBody), std::move(result.prettyBody));
+            // Compare only resident editor data, never a tab's deferred reader.
+            // A replay still replaces the request, headers, timing and selection.
+            for(auto* view:{&gResponseView,&gCachedView})if(view->owner.lock()==tab){
+                if(view->body==tab->responseBody){
+                    view->body=view->source=tab->responseBody;
+                }else if(view==&gCachedView)dropCachedView();
+                else *view={};
+            }
             tab->responseHeaders = std::move(result.headers);
             tab->statusCode=result.statusCode;tab->summary=std::to_wstring(result.statusCode)+L" "+result.statusText+L"    "+std::to_wstring(result.durationMs)+L" ms";
             if(result.truncated)tab->summary+=L" · 响应已截断";
@@ -3964,6 +4095,16 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
 }
 }
 
+static bool nextUiMessage(MSG& message) {
+    // Service paints, input and completions between batches. The pending text
+    // belongs to the active view, so replacing it cancels work without a queue.
+    while(gResponsePage==0 && !gResponseView.pendingText.empty()){
+        if(PeekMessageW(&message,nullptr,0,0,PM_REMOVE))return message.message!=WM_QUIT;
+        appendResponseChunk();
+    }
+    return GetMessageW(&message,nullptr,0,0)>0;
+}
+
 int runMainWindow(HINSTANCE instance,int showCommand,const MainWindowServices& services) {
     gServices=services;
     uiDpi::initialize();
@@ -3971,7 +4112,7 @@ int runMainWindow(HINSTANCE instance,int showCommand,const MainWindowServices& s
     WNDCLASSW findPanelClass{};findPanelClass.hInstance=instance;findPanelClass.lpfnWndProc=responseFindPanelProc;findPanelClass.lpszClassName=L"FeatherApiResponseFind";findPanelClass.hCursor=LoadCursorW(nullptr,IDC_ARROW);findPanelClass.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&findPanelClass);
     WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"FeatherApiWindow";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(IDI_FEATHERAPI));wc.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);wc.style=CS_DBLCLKS;RegisterClassW(&wc);
     HWND window=CreateWindowW(wc.lpszClassName,L"FeatherApi",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,px(1280),px(820),nullptr,nullptr,instance,nullptr);
-    ShowWindow(window,showCommand);UpdateWindow(window);MSG message;while(GetMessageW(&message,nullptr,0,0)>0){
+    ShowWindow(window,showCommand);UpdateWindow(window);MSG message{};while(nextUiMessage(message)){
         if(message.message==WM_IME_STARTCOMPOSITION)gImeComposing=true;
         if(message.message==WM_IME_ENDCOMPOSITION)gImeComposing=false;
         bool mainActive=IsWindowEnabled(gWindow)!=FALSE&&!gClosingPrompt&&!gImeComposing;

@@ -3,6 +3,7 @@
 #include <richole.h>
 #include <tom.h>
 #include <algorithm>
+#include <climits>
 #include <cstring>
 
 namespace codeEditor {
@@ -96,7 +97,7 @@ void style(HWND editor, bool json, COLORREF foreground) {
     styleRange(editor, json, foreground, -1);
 }
 
-void restyleEditable(HWND editor, bool json, COLORREF foreground, int line) {
+static ITextDocument* textDocument(HWND editor) {
     IUnknown* richEdit = nullptr;
     ITextDocument* document = nullptr;
     SendMessageW(editor, EM_GETOLEINTERFACE, 0, (LPARAM)&richEdit);
@@ -104,6 +105,34 @@ void restyleEditable(HWND editor, bool json, COLORREF foreground, int line) {
         richEdit->QueryInterface(__uuidof(ITextDocument), (void**)&document);
         richEdit->Release();
     }
+    return document;
+}
+
+bool appendResponseText(HWND editor, std::wstring_view text) {
+    // A TOM range is independent of the user's selection. EM_REPLACESEL would
+    // scroll to the tail and force layout of all preceding paragraphs.
+    auto* document = textDocument(editor);
+    if (!document) return false;
+    ITextRange* tail = nullptr;
+    document->Range(LONG_MAX, LONG_MAX, &tail);
+    document->Release();
+    if (!tail) return false;
+    auto chunk = SysAllocStringLen(text.data(), static_cast<UINT>(text.size()));
+    bool ok = false;
+    if (chunk) {
+        SendMessageW(editor, EM_SETREADONLY, FALSE, 0);
+        // CRLF is stored as one CR. Rich Edit returns S_FALSE for that
+        // normalization even when every character has been inserted.
+        ok = SUCCEEDED(tail->SetText(chunk));
+        SendMessageW(editor, EM_SETREADONLY, TRUE, 0);
+        SysFreeString(chunk);
+    }
+    tail->Release();
+    return ok;
+}
+
+void restyleEditable(HWND editor, bool json, COLORREF foreground, int line) {
+    auto* document = textDocument(editor);
     if (!document) return;
     // Syntax colors are presentation, not edits: keep the user's undo/redo history intact.
     if (FAILED(document->Undo(tomSuspend, nullptr))) {

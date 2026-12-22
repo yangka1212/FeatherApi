@@ -354,23 +354,39 @@ struct SqliteWorkspace::Session {
 
     // Metadata-only updates advance the version without changing the BLOBs.
     // Replacing either BLOB starts a new identity for future readers.
+    using Columns = std::pair<string, string>;
     struct Revision {
         std::mutex mutex;
         string value;
+        std::unique_ptr<Columns> retired;
         explicit Revision(string token):value(std::move(token)){}
     };
-    std::unordered_map<string, std::shared_ptr<Revision>> revisions;
+    struct StoredResponse {
+        std::shared_ptr<Revision> revision;
+        ResponseBody body;
+    };
+    std::unordered_map<string, StoredResponse> revisions;
 
-    ResponseBody response(const wstring& path, const string& id) const {
-        return ResponseBody::deferred([path, id, version = revisions.at(id)](string& raw, string& pretty) {
+    ResponseBody response(const wstring& path, const string& id) {
+        auto& stored = revisions.at(id);
+        if (stored.body.pending()) return stored.body;
+        stored.revision = std::make_shared<Revision>(cases.at(id));
+        stored.body = ResponseBody::deferred([path, id, version = stored.revision](string& raw, string& pretty) {
             try {
+                string token;
+                {
+                    std::lock_guard<std::mutex> guard(version->mutex);
+                    if (version->retired) {
+                        raw = version->retired->first;
+                        pretty = version->retired->second;
+                        return true;
+                    }
+                    token = version->value;
+                }
                 Database db(path, SQLITE_OPEN_READONLY);
                 Statement row(db, "SELECT raw,pretty FROM cases WHERE id=? AND version=?");
                 row.bind(1, id);
-                {
-                    std::lock_guard<std::mutex> guard(version->mutex);
-                    row.bind(2, version->value);
-                }
+                row.bind(2, token);
                 if (!row.row()) return false;
                 raw = row.text(0, true);
                 pretty = row.text(1, true);
@@ -378,7 +394,65 @@ struct SqliteWorkspace::Session {
             } catch (const Failure&) {
                 return false;
             }
-        });
+        }, id);
+        return stored.body;
+    }
+
+    bool current(const ResponseBody& body) const {
+        if (!body.pending()) return false;
+        const auto found = revisions.find(body.sourceId());
+        return found != revisions.end() && found->second.body.sameSnapshot(body);
+    }
+
+    // Take the old columns in the writer's transaction, before any source is
+    // updated or deleted. A second connection can be blocked by our own writes
+    // once a large batch spills out of SQLite's page cache.
+    std::vector<CaseChange> copyResponses(const Database& db, const Catalog& next,
+                                         const SaveDelta& delta, const string& token) const {
+        std::vector<CaseChange> remaining;
+        std::optional<Statement> copy;
+        for (const auto& change : delta.cases) {
+            const auto& row = *change.row;
+            if (cases.count(row.id) || !current(row.responseBody)) {
+                remaining.push_back(change);
+                continue;
+            }
+            require(change.payload && change.raw && change.pretty && next.count({"case", row.id}));
+            if (!copy) copy.emplace(db,
+                "INSERT INTO cases(id,payload,version,raw,pretty) "
+                "SELECT ?1,?2,?3,raw,pretty FROM cases WHERE id=?4 AND version=?5");
+            const auto& source = row.responseBody.sourceId();
+            copy->bind(1, row.id);
+            copy->bind(2, workspace_codec::caseText(row));
+            copy->bind(3, token);
+            copy->bind(4, source);
+            copy->bind(5, cases.at(source));
+            copy->run();
+            expectCurrent(sqlite3_changes(db.get()) == 1);
+        }
+        return remaining;
+    }
+
+    // A scoped save can retire a source while its copy is still a draft.
+    // Keep one snapshot per affected revision, shared by all such drafts.
+    using Retired = std::unordered_map<string, std::unique_ptr<Columns>>;
+    Retired preserveDrafts(const Database& db, const Catalog& next, const SaveDelta& delta) const {
+        Retired retained;
+        if (delta.draftResponses.empty()) return retained;
+        std::unordered_set<string> replaced;
+        for (const auto& change : delta.cases)
+            if (change.raw || change.pretty) replaced.insert(change.row->id);
+        for (const auto& body : delta.draftResponses) {
+            const auto& id = body.sourceId();
+            if (!current(body) || retained.count(id) ||
+                (!replaced.count(id) && next.count({"case", id}))) continue;
+            Statement row(db, "SELECT raw,pretty FROM cases WHERE id=? AND version=?");
+            row.bind(1, id);
+            row.bind(2, cases.at(id));
+            expectCurrent(row.row());
+            retained.emplace(id, std::make_unique<Columns>(row.text(0, true), row.text(1, true)));
+        }
+        return retained;
     }
 
     void read(const wstring& path, AppData& data, bool verifyBodies = false) {
@@ -421,7 +495,7 @@ struct SqliteWorkspace::Session {
                 require(child && child->id == item.id);
                 const auto revision = rows.text(9);
                 cases.emplace(item.id, revision);
-                revisions.emplace(item.id, std::make_shared<Revision>(revision));
+                revisions.try_emplace(item.id);
                 if (verifyBodies) {
                     child->responseBody = ResponseBody(rows.text(10, true), rows.text(11, true));
                 } else {
@@ -479,16 +553,19 @@ struct SqliteWorkspace::Session {
         // Make conflicts local to the affected record. A concurrent write to
         // another request must neither block nor be overwritten by this save.
         Catalog next;
+        if (delta.catalog) next = project(data, *delta.catalog);
+        const auto& active = delta.catalog ? next : catalog;
+        auto retained = preserveDrafts(db, active, delta);
+        // New rows always have a catalog change. Leave ordinary updates alone.
+        const auto remaining = delta.catalog ? copyResponses(db, active, delta, token) : std::vector<CaseChange>{};
         if (delta.catalog) {
-            next = project(data, *delta.catalog);
             updateCatalog(db, catalog, next, requests, cases);
             Statement change(db, "UPDATE workspace SET catalog_version=? WHERE singleton=1");
             change.bind(1, token);
             change.run();
         }
-        const auto& active = delta.catalog ? next : catalog;
         writeRequests(db, delta.requests, active, requests, token);
-        writeCases(db, delta.cases, active, cases, token);
+        writeCases(db, delta.catalog ? remaining : delta.cases, active, cases, token);
         if (delta.catalog) {
             size_t nr = 0, nc = 0;
             for (const auto& [key, item] : next) {
@@ -504,6 +581,11 @@ struct SqliteWorkspace::Session {
             hasBackup = true;
         }
         db.exec("COMMIT");
+        for (auto& [id, columns] : retained) {
+            auto& revision = *revisions.at(id).revision;
+            std::lock_guard<std::mutex> guard(revision.mutex);
+            revision.retired = std::move(columns);
+        }
         if (delta.catalog) {
             for (const auto& [key, item] : catalog) {
                 if (next.count(key)) continue;
@@ -517,9 +599,11 @@ struct SqliteWorkspace::Session {
         for (const auto& change : delta.cases) {
             const auto& id = change.row->id;
             cases[id] = token;
-            if (change.raw || change.pretty) revisions[id] = std::make_shared<Revision>(token);
+            if (change.raw || change.pretty) revisions[id] = {};
             else {
-                auto& revision = *revisions.at(id);
+                auto& stored = revisions.at(id);
+                if (!stored.revision) continue;
+                auto& revision = *stored.revision;
                 std::lock_guard<std::mutex> guard(revision.mutex);
                 revision.value = token;
             }
