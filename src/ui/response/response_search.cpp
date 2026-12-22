@@ -1,4 +1,5 @@
 #include "ui/response/response_search.h"
+#include "ui/theme.h"
 #include "ui/editor/code_editor.h"
 #include <algorithm>
 
@@ -87,7 +88,7 @@ void ResponseSearch::paint(HWND editor, size_t queryLength, size_t current) {
                 end += length;
                 ++i;
             }
-            format.crBackColor = active ? RGB(147, 197, 253) : RGB(219, 234, 254);
+            format.crBackColor = active ? ui::theme::COLOR_MATCH_ACTIVE : ui::theme::COLOR_MATCH_OTHER;
             SendMessageW(editor, EM_SETSEL, first, end);
             SendMessageW(editor, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&format);
         }

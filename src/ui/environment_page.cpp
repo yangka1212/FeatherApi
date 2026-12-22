@@ -1,4 +1,6 @@
 #include "ui/environment_page.h"
+#include "ui/drawing.h"
+#include "ui/button_style.h"
 #include "domain/models.h"
 #include "platform/encoding.h"
 #include "resources.h"
@@ -6,6 +8,9 @@
 #include <winhttp.h>
 
 namespace {
+using namespace ui::theme;
+using ui::drawing::roundedRect;
+
 struct Page {
     EnvironmentSettings& data;
     std::string editing;
@@ -14,23 +19,10 @@ struct Page {
     HFONT heading{};
 };
 
-constexpr COLORREF ink=RGB(31,41,55), muted=RGB(107,114,128), accent=RGB(37,99,235);
-constexpr COLORREF rail=RGB(247,248,250), border=RGB(211,219,232), paper=RGB(255,255,255);
-
 RECT units(HWND page,int x,int y,int right,int bottom) {
     RECT rect{x,y,right,bottom};
     MapDialogRect(page,&rect);
     return rect;
-}
-
-void rounded(HDC dc,RECT rect,COLORREF fill,COLORREF edge,int radius) {
-    auto oldPen=SelectObject(dc,GetStockObject(DC_PEN));
-    auto oldBrush=SelectObject(dc,GetStockObject(DC_BRUSH));
-    SetDCPenColor(dc,edge);
-    SetDCBrushColor(dc,fill);
-    RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,radius,radius);
-    SelectObject(dc,oldBrush);
-    SelectObject(dc,oldPen);
 }
 
 void paintPage(HWND page) {
@@ -38,9 +30,8 @@ void paintPage(HWND page) {
     auto dc=BeginPaint(page,&ps);
     FillRect(dc,&ps.rcPaint,GetSysColorBrush(COLOR_WINDOW));
     auto sidebar=units(page,0,0,116,198);
-    SetDCBrushColor(dc,rail);
-    FillRect(dc,&sidebar,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    auto radius=units(page,0,0,5,0).right;
+    ui::drawing::solidRect(dc,sidebar,COLOR_SIDEBAR);
+    auto diameter=units(page,0,0,ENV_DIAMETER_DLU,0).right;
     for(int id:{IDC_ENV_NAME,IDC_ENV_HOST}){
         auto edit=GetDlgItem(page,id);
         RECT rect{};
@@ -48,7 +39,7 @@ void paintPage(HWND page) {
         MapWindowPoints(nullptr,page,reinterpret_cast<POINT*>(&rect),2);
         auto padding=units(page,0,0,6,4);
         InflateRect(&rect,padding.right,padding.bottom);
-        rounded(dc,rect,paper,GetFocus()==edit?accent:border,radius);
+        roundedRect(dc,rect,COLOR_WHITE,GetFocus()==edit?COLOR_ACCENT:COLOR_ENV_BORDER,diameter);
     }
     EndPaint(page,&ps);
 }
@@ -60,33 +51,34 @@ void drawControl(HWND page,const DRAWITEMSTRUCT& item,const Page& state) {
     bool row=item.CtlType==ODT_LISTBOX;
     bool selected=item.itemState&ODS_SELECTED;
     bool primary=item.CtlID==IDOK;
-    COLORREF color=ink;
+    COLORREF color=COLOR_PRIMARY;
     std::wstring label;
     if(row){
-        SetDCBrushColor(dc,rail);
-        FillRect(dc,&rect,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        ui::drawing::solidRect(dc,rect,COLOR_SIDEBAR);
         if(item.itemID==static_cast<UINT>(-1)){RestoreDC(dc,saved);return;}
-        if(selected)rounded(dc,rect,RGB(234,242,255),RGB(234,242,255),units(page,0,0,5,0).right);
+        if(selected)roundedRect(dc,rect,COLOR_SELECTED,COLOR_SELECTED,units(page,0,0,ENV_DIAMETER_DLU,0).right);
         auto length=SendMessageW(item.hwndItem,LB_GETTEXTLEN,item.itemID,0);
         label.resize(length+1);
         SendMessageW(item.hwndItem,LB_GETTEXT,item.itemID,reinterpret_cast<LPARAM>(label.data()));
         label.resize(length);
         InflateRect(&rect,-units(page,0,0,6,0).right,0);
-        if(selected)color=accent;
+        if(selected)color=COLOR_ACCENT;
         if(label==toWide(state.data.activeEnvironment)){
             auto dot=units(page,0,0,4,0).right;
             int top=(rect.top+rect.bottom-dot)/2;
-            rounded(dc,{rect.right-dot,top,rect.right,top+dot},accent,accent,dot);
+            roundedRect(dc,{rect.right-dot,top,rect.right,top+dot},COLOR_ACCENT,COLOR_ACCENT,dot);
             rect.right-=dot*2;
         }
     }else{
         wchar_t caption[64]{};
         GetWindowTextW(item.hwndItem,caption,64);
         label=caption;
-        auto fill=primary?(selected?RGB(29,78,216):accent):(selected?RGB(238,242,247):paper);
-        rounded(dc,rect,fill,primary?fill:border,units(page,0,0,5,0).right);
-        color=primary?paper:(item.CtlID==IDC_ENV_DELETE?RGB(180,56,66):ink);
-        if(item.itemState&ODS_DISABLED)color=RGB(161,168,180);
+        const auto variant=primary ? ButtonVariant::EnvironmentPrimary :
+            (item.CtlID==IDC_ENV_DELETE ? ButtonVariant::EnvironmentDelete : ButtonVariant::Environment);
+        const bool disabled=(item.itemState&ODS_DISABLED)!=0;
+        const auto colors=buttonColors(variant,{false,selected,disabled,false});
+        roundedRect(dc,rect,colors.fill,colors.border,units(page,0,0,ENV_DIAMETER_DLU,0).right);
+        color=colors.text;
     }
     SetBkMode(dc,TRANSPARENT);
     SetTextColor(dc,color);
@@ -205,9 +197,9 @@ INT_PTR CALLBACK pageProc(HWND page,UINT msg,WPARAM w,LPARAM l) {
     if(msg==WM_CTLCOLORSTATIC||msg==WM_CTLCOLORLISTBOX||msg==WM_CTLCOLOREDIT){
         auto dc=reinterpret_cast<HDC>(w);
         int id=GetDlgCtrlID(reinterpret_cast<HWND>(l));
-        auto background=(id==IDC_ENV_LIST_TITLE||id==IDC_ENV_LIST)?rail:paper;
+        auto background=(id==IDC_ENV_LIST_TITLE||id==IDC_ENV_LIST)?COLOR_SIDEBAR:COLOR_WHITE;
         SetBkColor(dc,background);
-        SetTextColor(dc,(id==IDC_ENV_MESSAGE||id==-1)?muted:ink);
+        SetTextColor(dc,(id==IDC_ENV_MESSAGE||id==-1)?COLOR_SECONDARY:COLOR_PRIMARY);
         SetDCBrushColor(dc,background);
         return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
     }

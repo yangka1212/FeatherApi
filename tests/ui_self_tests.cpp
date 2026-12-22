@@ -50,6 +50,62 @@ HRESULT WINAPI testTaskDialog(const TASKDIALOGCONFIG* config,int* button,int* ra
 static void check(bool condition,const char* name) {
     std::cout<<(condition?"PASS  ":"FAIL  ")<<name<<"\n";if(!condition)++failures;
 }
+static void checkButtonPainting() {
+    const int width=px(120),height=px(36);
+    HDC screen=GetDC(gWindow),dc=CreateCompatibleDC(screen);
+    HBITMAP surface=CreateCompatibleBitmap(screen,width,height);
+    auto previous=SelectObject(dc,surface);
+    HWND oldHot=gRequestToolbarHot;
+    auto render=[&](HWND button,UINT state){
+        DRAWITEMSTRUCT item{};
+        item.CtlType=ODT_BUTTON;
+        item.CtlID=GetDlgCtrlID(button);
+        item.hwndItem=button;
+        item.itemState=state;
+        item.rcItem={0,0,width,height};
+        item.hDC=dc;
+        drawButton(&item);
+        return GetPixel(dc,px(12),height/2);
+    };
+    gRequestToolbarHot=nullptr;
+    check(render(gSend,0)==RGB(37,99,235) && render(gSend,ODS_SELECTED)==RGB(29,78,216) &&
+          render(gSend,ODS_DISABLED)==RGB(225,232,244),"send button keeps normal, pressed and disabled fills");
+    gRequestToolbarHot=gSend;
+    check(render(gSend,0)==RGB(32,87,218) && render(gSend,ODS_SELECTED)==RGB(29,78,216),
+          "send button press takes precedence over hover");
+    gRequestToolbarHot=gFormat;
+    check(render(gFormat,0)==RGB(244,246,249) && render(gFormat,ODS_SELECTED)==RGB(235,239,245) &&
+          render(gFormat,ODS_DISABLED)==RGB(250,251,253),"secondary button keeps hover, pressed and disabled fills");
+    render(gEmptyNewRequest,ODS_FOCUS);
+    check(GetPixel(dc,width/2,px(4))==RGB(255,255,255),"empty page action has a white inset focus ring");
+    render(gEmptyNewRequest,ODS_FOCUS|ODS_NOFOCUSRECT);
+    check(GetPixel(dc,width/2,px(4))==RGB(37,99,235),"hidden focus ring leaves the primary fill intact");
+    // Nonzero origins exercise partial repaints of menu rows and tab strips.
+    PatBlt(dc,0,0,width,height,BLACKNESS);
+    const RECT dirty{px(8),px(6),width-px(8),height-px(6)};
+    {
+        ui::drawing::PaintBuffer buffer(dc,dirty);
+        ui::drawing::solidRect(buffer.context(),dirty,RGB(255,255,255));
+    }
+    check(GetPixel(dc,dirty.left,dirty.top)==RGB(255,255,255) &&
+          GetPixel(dc,dirty.right-1,dirty.bottom-1)==RGB(255,255,255) &&
+          GetPixel(dc,dirty.left-1,dirty.top)==RGB(0,0,0) &&
+          GetPixel(dc,dirty.right,dirty.bottom)==RGB(0,0,0),
+          "partial buffering preserves the paint origin and surrounding pixels");
+
+    const auto oldPen=GetCurrentObject(dc,OBJ_PEN),oldBrush=GetCurrentObject(dc,OBJ_BRUSH);
+    const auto oldInk=GetDCPenColor(dc),oldFill=GetDCBrushColor(dc);
+    ui::drawing::roundedRect(dc,dirty,RGB(240,245,250),RGB(37,99,235),px(8),px(1));
+    check(GetCurrentObject(dc,OBJ_PEN)==oldPen && GetCurrentObject(dc,OBJ_BRUSH)==oldBrush &&
+          GetDCPenColor(dc)==oldInk && GetDCBrushColor(dc)==oldFill,
+          "rounded drawing restores GDI objects and colors");
+    gRequestToolbarHot=oldHot;
+    SelectObject(dc,previous);
+    DeleteObject(surface);
+    DeleteDC(dc);
+    ReleaseDC(gWindow,screen);
+}
+
 static void finish(const std::shared_ptr<TabState>& tab,bool success,bool cancelled=false,unsigned status=200) {
     auto done=new HttpCompletion();done->tab=tab;done->result.transportSuccess=success;done->result.cancelled=cancelled;
     done->result.statusCode=status;done->result.statusText=L"Test";done->result.durationMs=42;
@@ -502,6 +558,7 @@ static void runRequestToolbarTests(ApiRequest* request) {
                 rect.bottom<=client.bottom&&rect.right>rect.left&&rect.bottom>rect.top;
             for(size_t j=i+1;j<actions.size();++j){RECT overlap{};usable=usable&&!IntersectRect(&overlap,&rect,&actions[j]);}
         }
+        checkButtonPainting();
         RECT frame=boundsInWindow(gUrlFrame),url=boundsInWindow(gUrl),send=boundsInWindow(gSend),cancel=boundsInWindow(gCancel);
         RECT method=boundsInWindow(gMethod);
         check(method.right==frame.left&&method.top==frame.top&&method.bottom==frame.bottom,

@@ -1,5 +1,7 @@
 #include "ui/main_window.h"
 #include "ui/dpi.h"
+#include "ui/drawing.h"
+#include "ui/button_style.h"
 #include "ui/environment_page.h"
 #include "ui/response/response_search.h"
 #include "ui/sidebar_tree.h"
@@ -37,6 +39,9 @@ using std::wstring;
 using codeEditor::jsonValueSelection;
 
 namespace {
+using namespace ui::theme;
+using ui::drawing::drawBufferedItem;
+
 enum : int {
     IDC_SEARCH=100,IDC_ADD_FOLDER,IDC_TREE,IDC_REQUEST_TABS,IDC_METHOD,IDC_URL,IDC_SAVE,IDC_SAVE_MORE,
     IDC_SEND,IDC_CANCEL,IDC_EDITOR_TABS,IDC_KV_LIST,IDC_ADD_ROW,IDC_DELETE_ROW,IDC_BODY_TYPE,
@@ -67,19 +72,6 @@ constexpr UINT_PTR RESPONSE_FIND_TIMER=8;
 constexpr UINT_PTR SAVE_CHECK_TIMER=9;
 constexpr size_t STYLE_LIMIT=32*1024;
 constexpr size_t FIND_DELAY_THRESHOLD=256*1024;
-constexpr int SECTION_TAB_WIDTH=62;
-constexpr int REQUEST_TAB_HORIZONTAL_PADDING=13;
-constexpr int REQUEST_TAB_MAX_WIDTH=240;
-constexpr int REQUEST_TAB_HEIGHT=44;
-constexpr int TAB_ACTION_HEIGHT=34;
-constexpr int TAB_ACTION_TOP=(REQUEST_TAB_HEIGHT-TAB_ACTION_HEIGHT)/2;
-constexpr int ENTRY_ROW_HEIGHT=32;
-constexpr int ENTRY_HEADER_HEIGHT=32;
-constexpr int REQUEST_BAR_TOP=60;
-constexpr int REQUEST_BAR_HEIGHT=40;
-constexpr int REQUEST_CONTROL_CORNER_DIAMETER=10;
-constexpr int REQUEST_EDITOR_TOP=REQUEST_BAR_TOP+REQUEST_BAR_HEIGHT+10;
-
 wstring gRenderedSearch;
 bool gSearchComposing=false;
 enum class JsonCheck { None, Send, Format, Compress };
@@ -258,12 +250,12 @@ void updateSearchFormatting() {
 }
 void recreateFonts() {
     if(gUiFont)DeleteObject(gUiFont);if(gCodeFont)DeleteObject(gCodeFont);if(gTitleFont)DeleteObject(gTitleFont);if(gTreeFolderFont)DeleteObject(gTreeFolderFont);if(gTreeMethodFont)DeleteObject(gTreeMethodFont);if(gEntryTypeFont)DeleteObject(gEntryTypeFont);
-    gUiFont=CreateFontW(-px(13),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    gCodeFont=CreateFontW(-px(13),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,FIXED_PITCH,L"Consolas");
-    gTitleFont=CreateFontW(-px(21),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    gTreeFolderFont=CreateFontW(-px(13),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    gTreeMethodFont=CreateFontW(-px(10),0,0,0,FW_BOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    gEntryTypeFont=CreateFontW(-px(11),0,0,0,FW_MEDIUM,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    gUiFont=ui::drawing::createFont(BODY_FONT,gDpi);
+    gCodeFont=ui::drawing::createFont(CODE_FONT,gDpi);
+    gTitleFont=ui::drawing::createFont(TITLE_FONT,gDpi);
+    gTreeFolderFont=ui::drawing::createFont(STRONG_FONT,gDpi);
+    gTreeMethodFont=ui::drawing::createFont(METHOD_FONT,gDpi);
+    gEntryTypeFont=ui::drawing::createFont(TYPE_FONT,gDpi);
 }
 int fontTextHeight(HWND control,HFONT font) {
     HDC dc=GetDC(control);HGDIOBJ oldFont=SelectObject(dc,font);TEXTMETRICW metrics{};GetTextMetricsW(dc,&metrics);SelectObject(dc,oldFont);ReleaseDC(control,dc);return (int)metrics.tmHeight;
@@ -348,29 +340,12 @@ int askSaveChanges(const wstring& title,const wstring& message,bool exiting=fals
     return choice;
 }
 
-constexpr COLORREF COLOR_ACCENT=RGB(37,99,235);
-constexpr COLORREF COLOR_PRIMARY=RGB(31,41,55);
-constexpr COLORREF COLOR_SECONDARY=RGB(107,114,128);
-constexpr COLORREF COLOR_BORDER=RGB(229,231,235);
-constexpr COLORREF COLOR_SIDEBAR=RGB(247,248,250);
-constexpr COLORREF COLOR_SELECTED=RGB(234,242,255);
-constexpr COLORREF COLOR_HOVER=RGB(238,242,247);
-constexpr COLORREF COLOR_SELECTED_BORDER=RGB(199,218,255);
-constexpr COLORREF COLOR_ENTRY_EDIT=RGB(242,247,255);
-
-void fillRoundRect(HDC dc,const RECT& rect,COLORREF color,int radius) {
-    HBRUSH brush=CreateSolidBrush(color);HPEN pen=CreatePen(PS_SOLID,1,color);
-    auto oldBrush=(HBRUSH)SelectObject(dc,brush);auto oldPen=(HPEN)SelectObject(dc,pen);
-    RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,px(radius),px(radius));
-    SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);DeleteObject(brush);
+void fillRoundRect(HDC dc,const RECT& rect,COLORREF color,int diameter) {
+    ui::drawing::roundedRect(dc,rect,color,color,px(diameter));
 }
 
-void drawFocusRing(HDC dc,RECT rect,int radius=6) {
-    HPEN pen=CreatePen(PS_SOLID,std::max(1,px(1)),COLOR_ACCENT);
-    auto oldPen=(HPEN)SelectObject(dc,pen);
-    auto oldBrush=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
-    RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,px(radius),px(radius));
-    SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+void drawFocusRing(HDC dc,const RECT& rect,int diameter=FOCUS_DIAMETER,COLORREF color=COLOR_ACCENT) {
+    ui::drawing::focusRing(dc,rect,color,px(diameter),std::max(1,px(1)));
 }
 
 void drawFolderGlyph(HDC dc,RECT rect,bool open,bool module) {
@@ -424,8 +399,8 @@ LRESULT drawTreeItem(const NMTVCUSTOMDRAW* draw) {
     bool folder=ref->kind==NodeRef::Kind::Folder;bool selected=(draw->nmcd.uItemState&CDIS_SELECTED)!=0;bool hot=(draw->nmcd.uItemState&CDIS_HOT)!=0;
     FillRect(draw->nmcd.hdc,&paintRow,gSidebarBrush);
     if(!folder&&(selected||hot)){
-        fillRoundRect(draw->nmcd.hdc,row,selected?COLOR_SELECTED:COLOR_HOVER,7);
-        if(selected){HBRUSH border=CreateSolidBrush(COLOR_SELECTED_BORDER);HRGN region=CreateRoundRectRgn(row.left,row.top,row.right,row.bottom,px(7),px(7));FrameRgn(draw->nmcd.hdc,region,border,1,1);DeleteObject(region);DeleteObject(border);}
+        fillRoundRect(draw->nmcd.hdc,row,selected?COLOR_SELECTED:COLOR_HOVER,TREE_ITEM_DIAMETER);
+        if(selected){HBRUSH border=CreateSolidBrush(COLOR_SELECTED_BORDER);HRGN region=CreateRoundRectRgn(row.left,row.top,row.right,row.bottom,px(TREE_ITEM_DIAMETER),px(TREE_ITEM_DIAMETER));FrameRgn(draw->nmcd.hdc,region,border,1,1);DeleteObject(region);DeleteObject(border);}
     }
     SetBkMode(draw->nmcd.hdc,TRANSPARENT);int x=treeItemContentLeft(item);int center=(itemRect.top+itemRect.bottom)/2;
     bool hasChildren=TreeView_GetChild(gTree,item)!=nullptr;
@@ -466,7 +441,7 @@ LRESULT drawTreeItem(const NMTVCUSTOMDRAW* draw) {
         }
         SetTextColor(draw->nmcd.hdc,COLOR_PRIMARY);DrawTextW(draw->nmcd.hdc,text.c_str(),-1,&textRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(draw->nmcd.hdc,old);
     }else{
-        auto requestCase=(ApiRequestCase*)ref->value;SetTextColor(draw->nmcd.hdc,RGB(229,159,0));RECT diamond{textRect.left,center-px(4),textRect.left+px(8),center+px(4)};POINT points[]={{(diamond.left+diamond.right)/2,diamond.top},{diamond.right,(diamond.top+diamond.bottom)/2},{(diamond.left+diamond.right)/2,diamond.bottom},{diamond.left,(diamond.top+diamond.bottom)/2}};HBRUSH brush=CreateSolidBrush(RGB(229,159,0));auto oldBrush=(HBRUSH)SelectObject(draw->nmcd.hdc,brush);Polygon(draw->nmcd.hdc,points,4);SelectObject(draw->nmcd.hdc,oldBrush);DeleteObject(brush);
+        auto requestCase=(ApiRequestCase*)ref->value;SetTextColor(draw->nmcd.hdc,COLOR_CASE_MARKER);RECT diamond{textRect.left,center-px(4),textRect.left+px(8),center+px(4)};POINT points[]={{(diamond.left+diamond.right)/2,diamond.top},{diamond.right,(diamond.top+diamond.bottom)/2},{(diamond.left+diamond.right)/2,diamond.bottom},{diamond.left,(diamond.top+diamond.bottom)/2}};HBRUSH brush=CreateSolidBrush(COLOR_CASE_MARKER);auto oldBrush=(HBRUSH)SelectObject(draw->nmcd.hdc,brush);Polygon(draw->nmcd.hdc,points,4);SelectObject(draw->nmcd.hdc,oldBrush);DeleteObject(brush);
         textRect.left+=px(18);auto old=(HFONT)SelectObject(draw->nmcd.hdc,gUiFont);SetTextColor(draw->nmcd.hdc,COLOR_PRIMARY);text=toWide(requestCase->name);DrawTextW(draw->nmcd.hdc,text.c_str(),-1,&textRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_END_ELLIPSIS);SelectObject(draw->nmcd.hdc,old);
     }
     RestoreDC(draw->nmcd.hdc,savedDc);return CDRF_SKIPDEFAULT;
@@ -479,11 +454,10 @@ void drawRequestSpinner(HDC dc,int x,int y,std::chrono::steady_clock::time_point
     int frame=(int)((elapsed/100)%8);
     constexpr POINT offsets[]={{0,-5},{4,-4},{5,0},{4,4},{0,5},{-4,4},{-5,0},{-4,-4}};
     // Leave a moving gap so rotation is visible even when shades look alike.
-    constexpr COLORREF trail[]={COLOR_ACCENT,RGB(59,130,246),RGB(96,165,250),RGB(147,197,253),RGB(191,219,254)};
     SelectObject(dc,GetStockObject(NULL_PEN));
     SelectObject(dc,GetStockObject(DC_BRUSH));
     int fade=0;
-    for(COLORREF color:trail){
+    for(COLORREF color:SPINNER_TRAIL){
         int i=(frame+8-fade)%8;
         SetDCBrushColor(dc,color);
         int cx=x+px(offsets[i].x),cy=y+px(offsets[i].y),radius=px(fade==0?2:1);
@@ -504,20 +478,6 @@ RECT requestTabCloseRect(HWND tab,int index) {
     return {rect.right-px(27),center-px(11),rect.right-px(5),center+px(11)};
 }
 
-struct MethodStyle { const wchar_t* method; COLORREF text,background; };
-MethodStyle methodStyle(const wstring& method,bool disabled) {
-
-    static constexpr MethodStyle styles[]={
-        {L"GET",RGB(21,128,91),RGB(241,249,245)},
-        {L"POST",RGB(161,98,7),RGB(255,249,235)},
-        {L"PUT",RGB(37,99,235),RGB(243,247,255)},
-        {L"PATCH",RGB(124,58,180),RGB(248,244,252)},
-        {L"DELETE",RGB(190,55,65),RGB(253,244,245)}
-    };
-    if(!disabled)for(const auto& style:styles)if(method==style.method)return style;
-    return {nullptr,COLOR_SECONDARY,RGB(235,238,243)};
-}
-
 void paintRequestTabs(HWND tab,HDC dc) {
     RECT client{};GetClientRect(tab,&client);FillRect(dc,&client,gWhiteBrush);
     auto oldFont=(HFONT)SelectObject(dc,gUiFont);SetBkMode(dc,TRANSPARENT);
@@ -526,10 +486,10 @@ void paintRequestTabs(HWND tab,HDC dc) {
         RECT card=requestTabCardRect(tab,index);if(!RectVisible(dc,&card))continue;
         bool active=index==selected,hot=enabled&&index==gRequestTabHot;
         if(active){
-            fillRoundRect(dc,card,RGB(243,247,255),5);
+            fillRoundRect(dc,card,COLOR_TAB_ACTIVE,SMALL_DIAMETER);
             RECT accent{card.left,card.top,card.right,card.top+px(2)};
             FillRect(dc,&accent,gAccentBrush);
-        }else if(hot)fillRoundRect(dc,card,RGB(247,248,250),5);
+        }else if(hot)fillRoundRect(dc,card,COLOR_SIDEBAR,SMALL_DIAMETER);
         else if(index+1!=selected){
             RECT divider{card.right+px(2),card.top+px(9),card.right+px(3),card.bottom-px(9)};
             FillRect(dc,&divider,gBorderBrush);
@@ -546,13 +506,13 @@ void paintRequestTabs(HWND tab,HDC dc) {
         RECT prefix{left,card.top,std::min<LONG>(left+methodSize.cx,end),card.bottom};
         DrawTextW(dc,method.c_str(),-1,&prefix,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
         RECT name{prefix.right+px(5),card.top,end-(state.displayedDirty?px(8):0),card.bottom};
-        SelectObject(dc,active?gTreeFolderFont:gUiFont);SetTextColor(dc,!enabled?COLOR_SECONDARY:(active?COLOR_PRIMARY:RGB(75,85,99)));
+        SelectObject(dc,active?gTreeFolderFont:gUiFont);SetTextColor(dc,!enabled?COLOR_SECONDARY:(active?COLOR_PRIMARY:COLOR_TAB_TEXT));
         wstring title=toWide(request.name);DrawTextW(dc,title.c_str(),-1,&name,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
         if(state.displayedDirty){RECT dot{end-px(4),center-px(2),end,center+px(2)};fillRoundRect(dc,dot,COLOR_ACCENT,4);}
         if(hot){
             bool closeHot=enabled&&index==gRequestTabCloseHot;
-            if(closeHot)fillRoundRect(dc,close,RGB(222,229,239),6);
-            HPEN pen=CreatePen(PS_SOLID,px(1),closeHot?COLOR_PRIMARY:RGB(148,156,169));auto oldPen=(HPEN)SelectObject(dc,pen);
+            if(closeHot)fillRoundRect(dc,close,COLOR_CLOSE_HOT,HOVER_DIAMETER);
+            HPEN pen=CreatePen(PS_SOLID,px(1),closeHot?COLOR_PRIMARY:COLOR_CLOSE_ICON);auto oldPen=(HPEN)SelectObject(dc,pen);
             int x=(close.left+close.right)/2,y=(close.top+close.bottom)/2;
             MoveToEx(dc,x-px(3),y-px(3),nullptr);LineTo(dc,x+px(3)+1,y+px(3)+1);
             MoveToEx(dc,x+px(3),y-px(3),nullptr);LineTo(dc,x-px(3)-1,y+px(3)+1);
@@ -573,9 +533,9 @@ void paintSectionTabs(HWND tab,HDC dc) {
     int selected=TabCtrl_GetCurSel(tab);bool enabled=IsWindowEnabled(tab)!=FALSE;
     for(int index=0;index<TabCtrl_GetItemCount(tab);++index){
         RECT item{};TabCtrl_GetItemRect(tab,index,&item);item.top=client.top;item.bottom=client.bottom;
-        if(enabled&&index==sectionTabHot(tab)){RECT hover=item;InflateRect(&hover,-px(3),-px(4));fillRoundRect(dc,hover,COLOR_HOVER,6);}
+        if(enabled&&index==sectionTabHot(tab)){RECT hover=item;InflateRect(&hover,-px(3),-px(4));fillRoundRect(dc,hover,COLOR_HOVER,HOVER_DIAMETER);}
         wchar_t label[64]{};TCITEMW info{};info.mask=TCIF_TEXT;info.pszText=label;info.cchTextMax=64;TabCtrl_GetItem(tab,index,&info);
-        RECT text=item;text.bottom-=px(2);SetTextColor(dc,!enabled?RGB(156,163,175):(index==selected?COLOR_ACCENT:COLOR_SECONDARY));
+        RECT text=item;text.bottom-=px(2);SetTextColor(dc,!enabled?COLOR_DISABLED_TEXT:(index==selected?COLOR_ACCENT:COLOR_SECONDARY));
         DrawTextW(dc,label,-1,&text,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         if(index==selected){
             SIZE size{};GetTextExtentPoint32W(dc,label,lstrlenW(label),&size);
@@ -596,11 +556,9 @@ LRESULT CALLBACK sectionTabsProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR 
     if(message==WM_PRINTCLIENT){paintSectionTabs(h,(HDC)w);return 0;}
     if(message==WM_PAINT){
         PAINTSTRUCT paint{};HDC dc=BeginPaint(h,&paint);RECT client{};GetClientRect(h,&client);
-        int width=client.right-client.left,height=client.bottom-client.top;
-        if(width>0&&height>0){
-            HDC buffer=CreateCompatibleDC(dc);HBITMAP bitmap=CreateCompatibleBitmap(dc,width,height);auto oldBitmap=SelectObject(buffer,bitmap);
-            paintSectionTabs(h,buffer);BitBlt(dc,0,0,width,height,buffer,0,0,SRCCOPY);
-            SelectObject(buffer,oldBitmap);DeleteObject(bitmap);DeleteDC(buffer);
+        if(!IsRectEmpty(&client)){
+            ui::drawing::PaintBuffer buffer(dc,client);
+            paintSectionTabs(h,buffer.context());
         }
         EndPaint(h,&paint);return 0;
     }
@@ -662,30 +620,12 @@ void drawDropdownChevron(HDC dc,int cx,int cy,COLORREF ink,COLORREF face) {
 
 void drawEnvironmentBadge(HDC dc,RECT badge,const wstring& label) {
     if(label.empty())return;
-    fillRoundRect(dc,badge,RGB(243,240,255),5);
+    fillRoundRect(dc,badge,COLOR_ENV_BADGE,SMALL_DIAMETER);
     auto font=SelectObject(dc,gEntryTypeFont);
-    auto color=SetTextColor(dc,RGB(106,80,178));
+    auto color=SetTextColor(dc,COLOR_ENV_LABEL);
     int length=IS_HIGH_SURROGATE(label[0])&&label.size()>1?2:1;
     DrawTextW(dc,label.c_str(),length,&badge,DT_SINGLELINE|DT_VCENTER|DT_CENTER|DT_NOPREFIX);
     SelectObject(dc,font);SetTextColor(dc,color);
-}
-
-// Present the background, outline and text together, including during native hover repaints.
-template<class Paint>
-void drawBufferedItem(const DRAWITEMSTRUCT& item,Paint paint) {
-    const RECT& rect=item.rcItem;
-    int width=rect.right-rect.left,height=rect.bottom-rect.top;
-    if(width<=0||height<=0)return;
-    HDC dc=CreateCompatibleDC(item.hDC);
-    HBITMAP bitmap=dc?CreateCompatibleBitmap(item.hDC,width,height):nullptr;
-    if(bitmap){
-        auto previous=SelectObject(dc,bitmap);
-        DRAWITEMSTRUCT buffered=item;buffered.hDC=dc;buffered.rcItem={0,0,width,height};
-        paint(buffered);
-        BitBlt(item.hDC,rect.left,rect.top,width,height,dc,0,0,SRCCOPY);
-        SelectObject(dc,previous);DeleteObject(bitmap);
-    }else paint(item);
-    if(dc)DeleteDC(dc);
 }
 
 void drawRequestControl(const DRAWITEMSTRUCT* draw) {
@@ -698,13 +638,13 @@ void drawRequestControl(const DRAWITEMSTRUCT* draw) {
     bool inputFocused=GetFocus()==gUrl||GetFocus()==gMethod;
     wstring label=textOf(draw->hwndItem);
     bool saved=save&&label==L"已保存",failed=save&&gSaveFailed;
-    COLORREF background=RGB(255,255,255),border=RGB(218,224,233),foreground=COLOR_PRIMARY;
-    if(url)border=inputFocused?COLOR_ACCENT:RGB(211,219,230);
-    else if(send){background=disabled?RGB(225,232,244):(pressed?RGB(29,78,216):(hot?RGB(32,87,218):COLOR_ACCENT));border=background;foreground=RGB(255,255,255);}
-    else if(environment||manage||save||more||draw->CtlID==IDC_TAB_OVERFLOW){background=pressed?RGB(235,239,245):(hot?RGB(244,246,249):RGB(255,255,255));border=hot?RGB(196,205,217):RGB(218,224,233);foreground=hot?COLOR_PRIMARY:COLOR_SECONDARY;}
-    else {background=pressed?RGB(235,239,245):(hot?RGB(244,246,249):RGB(250,251,253));foreground=COLOR_SECONDARY;}
-    if(saved)foreground=RGB(21,128,91);if(failed)foreground=RGB(185,55,65);
-    if(disabled)foreground=RGB(156,163,175);
+    const auto variant=send ? ButtonVariant::Primary :
+        (draw->CtlID==IDC_CANCEL ? ButtonVariant::Cancel : ButtonVariant::Toolbar);
+    auto [background,border,foreground]=url ?
+        ButtonColors{COLOR_WHITE,fieldBorder(inputFocused,false),COLOR_PRIMARY} :
+        buttonColors(variant,{hot,pressed,disabled,false});
+    if(!disabled && saved)foreground=COLOR_SAVED;
+    if(!disabled && failed)foreground=COLOR_SAVE_FAILED;
     int savedDc=SaveDC(dc);IntersectClipRect(dc,rect.left,rect.top,rect.right,rect.bottom);
     if(url&&gUrl){
         RECT editor{};GetWindowRect(gUrl,&editor);
@@ -721,11 +661,7 @@ void drawRequestControl(const DRAWITEMSTRUCT* draw) {
     }else if(environment||save||manage||more){
         drawRoundedSegment(dc,rect,environment||save,background,border);
     }else{
-        HBRUSH brush=CreateSolidBrush(background);HPEN pen=CreatePen(PS_SOLID,px(1),border);
-        auto oldBrush=SelectObject(dc,brush);auto oldPen=SelectObject(dc,pen);
-        int diameter=px(REQUEST_CONTROL_CORNER_DIAMETER);
-        RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,diameter,diameter);
-        SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);DeleteObject(brush);
+        ui::drawing::roundedRect(dc,rect,background,border,px(REQUEST_CONTROL_CORNER_DIAMETER),px(1));
     }
     RestoreDC(dc,savedDc);
     int cy=(rect.top+rect.bottom)/2+(pressed?px(1):0);
@@ -753,7 +689,7 @@ void drawRequestControl(const DRAWITEMSTRUCT* draw) {
         // Keep cancellation text readable when the request is waiting to stop.
         if(!save&&!send){textRect=rect;format=(format&~DT_LEFT)|DT_CENTER;}
     }
-    if(disabled)foreground=RGB(156,163,175);SetTextColor(dc,foreground);
+    SetTextColor(dc,foreground);
     if(!more&&!manage)DrawTextW(dc,label.c_str(),-1,&textRect,format);
     HPEN pen=CreatePen(PS_SOLID,px(1),foreground);auto oldPen=(HPEN)SelectObject(dc,pen);auto oldBrush=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
     if(manage){
@@ -774,8 +710,8 @@ void drawRequestControl(const DRAWITEMSTRUCT* draw) {
         int cx=rect.left+px(26);POINT plane[]={{cx-px(7),cy-px(6)},{cx+px(7),cy},{cx-px(7),cy+px(6)},{cx-px(4),cy},{cx-px(7),cy-px(6)}};Polyline(dc,plane,5);MoveToEx(dc,cx-px(4),cy,nullptr);LineTo(dc,cx+px(7),cy);
     }
     SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);SelectObject(dc,oldFont);
-    if(save&&!saved&&gSaveStatus==L"未保存"){RECT dot{saveIconCenter+px(4),cy-px(11),saveIconCenter+px(9),cy-px(6)};fillRoundRect(dc,dot,COLOR_ACCENT,5);}
-    if((draw->itemState&ODS_FOCUS)&&!(draw->itemState&ODS_NOFOCUSRECT)){RECT focus=rect;InflateRect(&focus,-px(4),-px(4));drawFocusRing(dc,focus);}
+    if(save&&!saved&&gSaveStatus==L"未保存"){RECT dot{saveIconCenter+px(4),cy-px(11),saveIconCenter+px(9),cy-px(6)};fillRoundRect(dc,dot,COLOR_ACCENT,SMALL_DIAMETER);}
+    if((draw->itemState&ODS_FOCUS)&&!(draw->itemState&ODS_NOFOCUSRECT)){RECT focus=rect;InflateRect(&focus,-px(FOCUS_INSET),-px(FOCUS_INSET));drawFocusRing(dc,focus);}
 }
 
 void drawMethodLabel(HDC dc,RECT bounds,const wstring& method,bool disabled) {
@@ -790,8 +726,8 @@ void drawButton(const DRAWITEMSTRUCT* draw) {
         FillRect(draw->hDC,&draw->rcItem,gWhiteBrush);
         auto tab=selectedTab();COLORREF color=COLOR_SECONDARY;
         if(tab&&!tab->sending&&tab->summary.find(L"已取消")!=0){
-            if(tab->summary.find(L"网络错误")==0||tab->statusCode>=400)color=RGB(185,28,28);
-            else if(tab->statusCode>=200&&tab->statusCode<300)color=RGB(21,128,61);
+            if(tab->summary.find(L"网络错误")==0||tab->statusCode>=400)color=COLOR_ERROR_TEXT;
+            else if(tab->statusCode>=200&&tab->statusCode<300)color=COLOR_HTTP_SUCCESS;
         }
         int saved=SaveDC(draw->hDC);SelectObject(draw->hDC,gUiFont);SetBkMode(draw->hDC,TRANSPARENT);SetTextColor(draw->hDC,color);
         RECT rect=draw->rcItem;wstring label=tab&&tab->sending?tab->summary:responseToolbarText(textOf(draw->hwndItem));
@@ -828,17 +764,14 @@ void drawButton(const DRAWITEMSTRUCT* draw) {
         bool focused=GetFocus()==(search?gSearch:gAddFolder);
         bool hot=!search&&gAddFolderHot;
         bool pressed=!search&&(draw->itemState&ODS_SELECTED)!=0;
-        COLORREF background=pressed?RGB(235,239,245):(hot?RGB(244,246,249):RGB(255,255,255));
-        COLORREF border=focused?COLOR_ACCENT:(hot?RGB(196,205,217):RGB(211,219,230));
-        FillRect(draw->hDC,&draw->rcItem,gSidebarBrush);
-        HPEN pen=CreatePen(PS_SOLID,px(1),border);HBRUSH brush=CreateSolidBrush(background);
-        auto oldPen=(HPEN)SelectObject(draw->hDC,pen);auto oldBrush=(HBRUSH)SelectObject(draw->hDC,brush);
+        const auto colors=buttonColors(ButtonVariant::Secondary,{hot,pressed,false,focused});
         const RECT& rect=draw->rcItem;
-        RoundRect(draw->hDC,rect.left,rect.top,rect.right,rect.bottom,px(10),px(10));
-        SelectObject(draw->hDC,oldBrush);SelectObject(draw->hDC,oldPen);DeleteObject(brush);DeleteObject(pen);
+        FillRect(draw->hDC,&rect,gSidebarBrush);
+        ui::drawing::roundedRect(draw->hDC,rect,colors.fill,fieldBorder(focused,hot),
+                                 px(SEARCH_DIAMETER),px(1));
         if(!search){
             int cx=(rect.left+rect.right)/2,cy=(rect.top+rect.bottom)/2+(pressed?px(1):0);
-            HPEN glyph=CreatePen(PS_SOLID,px(1),COLOR_PRIMARY);oldPen=(HPEN)SelectObject(draw->hDC,glyph);
+            HPEN glyph=CreatePen(PS_SOLID,px(1),COLOR_PRIMARY);auto oldPen=(HPEN)SelectObject(draw->hDC,glyph);
             MoveToEx(draw->hDC,cx-px(5),cy,nullptr);LineTo(draw->hDC,cx+px(6),cy);
             MoveToEx(draw->hDC,cx,cy-px(5),nullptr);LineTo(draw->hDC,cx,cy+px(6));
             SelectObject(draw->hDC,oldPen);DeleteObject(glyph);
@@ -848,7 +781,7 @@ void drawButton(const DRAWITEMSTRUCT* draw) {
     if(draw->CtlID==IDC_URL_HOST){
         drawBufferedItem(*draw,[](const DRAWITEMSTRUCT& item){
             HDC dc=item.hDC;RECT rect=item.rcItem;FillRect(dc,&rect,gWhiteBrush);
-            fillRoundRect(dc,rect,gRequestToolbarHot==item.hwndItem?RGB(231,236,244):RGB(242,244,247),5);
+            fillRoundRect(dc,rect,gRequestToolbarHot==item.hwndItem?COLOR_HOST_HOT:COLOR_HOST_FACE,SMALL_DIAMETER);
             auto font=SelectObject(dc,gUiFont);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,COLOR_PRIMARY);
             RECT label=rect;InflateRect(&label,-px(8),0);
             auto host=textOf(item.hwndItem);
@@ -870,8 +803,8 @@ void drawButton(const DRAWITEMSTRUCT* draw) {
         bool disabled=(draw->itemState&ODS_DISABLED)!=0,pressed=(draw->itemState&ODS_SELECTED)!=0;
         bool hot=!disabled&&gResponseToolbarHot==draw->hwndItem;
         FillRect(draw->hDC,&draw->rcItem,gWhiteBrush);
-        if(!disabled&&(hot||pressed))fillRoundRect(draw->hDC,draw->rcItem,pressed?RGB(229,234,241):COLOR_HOVER,6);
-        COLORREF foreground=disabled?RGB(156,163,175):(hot||pressed?COLOR_PRIMARY:COLOR_SECONDARY);
+        if(!disabled&&(hot||pressed))fillRoundRect(draw->hDC,draw->rcItem,pressed?COLOR_ICON_PRESSED:COLOR_HOVER,HOVER_DIAMETER);
+        COLORREF foreground=disabled?COLOR_DISABLED_TEXT:(hot||pressed?COLOR_PRIMARY:COLOR_SECONDARY);
         // Retain the window text as the accessible name; the toolbar shows icons only.
         HPEN pen=CreatePen(PS_SOLID,px(1),foreground);auto oldPen=(HPEN)SelectObject(draw->hDC,pen);auto oldBrush=(HBRUSH)SelectObject(draw->hDC,GetStockObject(NULL_BRUSH));
         int cx=(draw->rcItem.left+draw->rcItem.right)/2,cy=(draw->rcItem.top+draw->rcItem.bottom)/2;
@@ -890,16 +823,16 @@ void drawButton(const DRAWITEMSTRUCT* draw) {
         if((draw->itemState&ODS_FOCUS)&&!(draw->itemState&ODS_NOFOCUSRECT)){RECT focus=draw->rcItem;InflateRect(&focus,-px(3),-px(3));drawFocusRing(draw->hDC,focus);}return;
     }
     if(draw->CtlID==IDC_RESPONSE_FIND_PANEL){
-        HBRUSH background=CreateSolidBrush(RGB(255,255,255));FillRect(draw->hDC,&draw->rcItem,background);DeleteObject(background);
-        HPEN pen=CreatePen(PS_SOLID,px(1),RGB(209,213,219));auto oldPen=(HPEN)SelectObject(draw->hDC,pen);auto oldBrush=(HBRUSH)SelectObject(draw->hDC,GetStockObject(NULL_BRUSH));
+        FillRect(draw->hDC,&draw->rcItem,gWhiteBrush);
+        HPEN pen=CreatePen(PS_SOLID,px(1),COLOR_FIND_BORDER);auto oldPen=(HPEN)SelectObject(draw->hDC,pen);auto oldBrush=(HBRUSH)SelectObject(draw->hDC,GetStockObject(NULL_BRUSH));
         Rectangle(draw->hDC,draw->rcItem.left,draw->rcItem.top,draw->rcItem.right,draw->rcItem.bottom);SelectObject(draw->hDC,oldBrush);SelectObject(draw->hDC,oldPen);DeleteObject(pen);return;
     }
     if(draw->CtlID==IDC_RESPONSE_FIND_PREV||draw->CtlID==IDC_RESPONSE_FIND_NEXT||draw->CtlID==IDC_RESPONSE_FIND_CLOSE){
         bool pressed=(draw->itemState&ODS_SELECTED)!=0,hot=(draw->itemState&ODS_HOTLIGHT)!=0;
         FillRect(draw->hDC,&draw->rcItem,gWhiteBrush);
-        if(hot||pressed){RECT hover=draw->rcItem;InflateRect(&hover,-px(2),-px(2));fillRoundRect(draw->hDC,hover,pressed?RGB(229,234,241):COLOR_HOVER,6);}
+        if(hot||pressed){RECT hover=draw->rcItem;InflateRect(&hover,-px(2),-px(2));fillRoundRect(draw->hDC,hover,pressed?COLOR_ICON_PRESSED:COLOR_HOVER,HOVER_DIAMETER);}
         int cx=(draw->rcItem.left+draw->rcItem.right)/2,cy=(draw->rcItem.top+draw->rcItem.bottom)/2+(pressed?px(1):0);
-        HPEN glyph=CreatePen(PS_SOLID,px(2),(draw->itemState&ODS_DISABLED)?RGB(190,195,203):(hot?COLOR_PRIMARY:COLOR_SECONDARY));auto oldPen=(HPEN)SelectObject(draw->hDC,glyph);
+        HPEN glyph=CreatePen(PS_SOLID,px(2),(draw->itemState&ODS_DISABLED)?COLOR_FIND_DISABLED:(hot?COLOR_PRIMARY:COLOR_SECONDARY));auto oldPen=(HPEN)SelectObject(draw->hDC,glyph);
         if(draw->CtlID==IDC_RESPONSE_FIND_CLOSE){
             int radius=px(4);MoveToEx(draw->hDC,cx-radius,cy-radius,nullptr);LineTo(draw->hDC,cx+radius,cy+radius);
             MoveToEx(draw->hDC,cx+radius,cy-radius,nullptr);LineTo(draw->hDC,cx-radius,cy+radius);
@@ -913,34 +846,27 @@ void drawButton(const DRAWITEMSTRUCT* draw) {
     if(draw->CtlID==IDC_EMPTY_NEW_REQUEST){
         bool pressed=(draw->itemState&ODS_SELECTED)!=0;
         FillRect(draw->hDC,&draw->rcItem,gWhiteBrush);
-        fillRoundRect(draw->hDC,draw->rcItem,pressed?RGB(29,78,216):COLOR_ACCENT,9);
+        const auto colors=buttonColors(ButtonVariant::Primary,{false,pressed,false,false});
+        fillRoundRect(draw->hDC,draw->rcItem,colors.fill,EMPTY_ACTION_DIAMETER);
         wchar_t label[64]{};GetWindowTextW(draw->hwndItem,label,64);
         auto oldFont=(HFONT)SelectObject(draw->hDC,gUiFont);
-        SetBkMode(draw->hDC,TRANSPARENT);SetTextColor(draw->hDC,RGB(255,255,255));
+        SetBkMode(draw->hDC,TRANSPARENT);SetTextColor(draw->hDC,colors.text);
         RECT textRect=draw->rcItem;DrawTextW(draw->hDC,label,-1,&textRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         SelectObject(draw->hDC,oldFont);
         if((draw->itemState&ODS_FOCUS)&&!(draw->itemState&ODS_NOFOCUSRECT)){
-            RECT focus=draw->rcItem;InflateRect(&focus,-px(4),-px(4));
-            HPEN pen=CreatePen(PS_SOLID,std::max(1,px(1)),RGB(255,255,255));
-            auto oldPen=(HPEN)SelectObject(draw->hDC,pen);
-            auto oldBrush=(HBRUSH)SelectObject(draw->hDC,GetStockObject(NULL_BRUSH));
-            RoundRect(draw->hDC,focus.left,focus.top,focus.right,focus.bottom,px(6),px(6));
-            SelectObject(draw->hDC,oldBrush);SelectObject(draw->hDC,oldPen);DeleteObject(pen);
+            RECT focus=draw->rcItem;InflateRect(&focus,-px(FOCUS_INSET),-px(FOCUS_INSET));
+            drawFocusRing(draw->hDC,focus,FOCUS_DIAMETER,COLOR_WHITE);
         }
         return;
     }
     bool pressed=(draw->itemState&ODS_SELECTED)!=0,disabled=(draw->itemState&ODS_DISABLED)!=0;
     bool hot=!disabled&&(gRequestToolbarHot==draw->hwndItem||(draw->itemState&ODS_HOTLIGHT)!=0);
     bool focused=(draw->itemState&ODS_FOCUS)!=0;
-    COLORREF background=disabled?RGB(250,251,253):(pressed?RGB(235,239,245):(hot?RGB(244,246,249):RGB(255,255,255)));
-    COLORREF border=focused?COLOR_ACCENT:(hot?RGB(196,205,217):COLOR_BORDER);
+    const auto colors=buttonColors(ButtonVariant::Secondary,{hot,pressed,disabled,focused});
     FillRect(draw->hDC,&draw->rcItem,gWhiteBrush);
-    HPEN pen=CreatePen(PS_SOLID,px(1),border);HPEN oldPen=(HPEN)SelectObject(draw->hDC,pen);
-    HBRUSH brush=CreateSolidBrush(background);HBRUSH oldBrush=(HBRUSH)SelectObject(draw->hDC,brush);
-    RoundRect(draw->hDC,draw->rcItem.left,draw->rcItem.top,draw->rcItem.right,draw->rcItem.bottom,px(8),px(8));
-    SelectObject(draw->hDC,oldBrush);SelectObject(draw->hDC,oldPen);DeleteObject(brush);DeleteObject(pen);
+    ui::drawing::roundedRect(draw->hDC,draw->rcItem,colors.fill,colors.border,px(BUTTON_DIAMETER),px(1));
     wchar_t text[128]{};GetWindowTextW(draw->hwndItem,text,128);HFONT oldFont=(HFONT)SelectObject(draw->hDC,gUiFont);
-    SetBkMode(draw->hDC,TRANSPARENT);SetTextColor(draw->hDC,disabled?RGB(156,163,175):(hot?COLOR_PRIMARY:COLOR_SECONDARY));
+    SetBkMode(draw->hDC,TRANSPARENT);SetTextColor(draw->hDC,colors.text);
     RECT textRect=draw->rcItem;DrawTextW(draw->hDC,text,-1,&textRect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);SelectObject(draw->hDC,oldFont);
     if(focused&&!(draw->itemState&ODS_NOFOCUSRECT))drawFocusRing(draw->hDC,draw->rcItem,7);
 }
@@ -1003,33 +929,30 @@ void sizeMethodDropdown() {
     RECT bounds{};GetClientRect(gMethod,&bounds);
     // The native combo adds its own chrome to the selected item's height.
     SendMessageW(gMethod,CB_SETITEMHEIGHT,(WPARAM)-1,2*rowHeight-bounds.bottom);
-    SendMessageW(gMethod,CB_SETITEMHEIGHT,0,px(26));
+    SendMessageW(gMethod,CB_SETITEMHEIGHT,0,px(COMBO_ROW_HEIGHT));
 }
 void paintDropdown(HWND h,HDC dc) {
     RECT rect{};GetClientRect(h,&rect);FillRect(dc,&rect,gWhiteBrush);
     bool disabled=IsWindowEnabled(h)==FALSE,focused=GetFocus()==h;
-    COLORREF border=focused?COLOR_ACCENT:(gDropdownHot==h?RGB(196,205,217):RGB(211,219,230));
-    if(h==gMethod)border=(focused||GetFocus()==gUrl)?COLOR_ACCENT:RGB(211,219,230);
+    COLORREF border=h==gMethod ? fieldBorder(focused||GetFocus()==gUrl,false) :
+                                fieldBorder(focused,gDropdownHot==h);
     wstring label=selectedComboText(h);
-    COLORREF background=disabled?RGB(250,251,253):RGB(255,255,255);
+    COLORREF background=disabled?COLOR_DISABLED_FACE:COLOR_WHITE;
     if(h==gMethod&&!disabled)background=methodStyle(label,false).background;
     if(h==gMethod){
         drawRoundedSegment(dc,rect,true,background,border);
         RECT divider{rect.right-1,rect.top+px(1),rect.right,rect.bottom-px(1)};
-        SetDCBrushColor(dc,RGB(211,219,230));FillRect(dc,&divider,(HBRUSH)GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc,COLOR_INPUT_BORDER);FillRect(dc,&divider,(HBRUSH)GetStockObject(DC_BRUSH));
     }else{
-        HBRUSH brush=CreateSolidBrush(background);HPEN pen=CreatePen(PS_SOLID,std::max(1,px(1)),border);
-        auto oldBrush=SelectObject(dc,brush);auto oldPen=SelectObject(dc,pen);
-        RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,px(9),px(9));
-        SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);DeleteObject(brush);
+        ui::drawing::roundedRect(dc,rect,background,border,px(FIELD_DIAMETER),std::max(1,px(1)));
     }
     auto oldFont=(HFONT)SelectObject(dc,gUiFont);SetBkMode(dc,TRANSPARENT);
-    SetTextColor(dc,disabled?RGB(156,163,175):COLOR_PRIMARY);
+    SetTextColor(dc,disabled?COLOR_DISABLED_TEXT:COLOR_PRIMARY);
     RECT textRect=rect;textRect.left+=px(12);textRect.right-=px(28);
     if(h==gMethod)drawMethodLabel(dc,textRect,label,disabled);
     else DrawTextW(dc,label.c_str(),-1,&textRect,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
     SelectObject(dc,oldFont);
-    HPEN pen=CreatePen(PS_SOLID,std::max(1,px(1)),disabled?RGB(156,163,175):COLOR_SECONDARY);
+    HPEN pen=CreatePen(PS_SOLID,std::max(1,px(1)),disabled?COLOR_DISABLED_TEXT:COLOR_SECONDARY);
     auto oldPen=SelectObject(dc,pen);int cx=rect.right-px(15),cy=(rect.top+rect.bottom)/2;
     MoveToEx(dc,cx-px(4),cy-px(1),nullptr);LineTo(dc,cx,cy+px(3));
     // LineTo excludes its endpoint; include the right tip so both arms are complete.
@@ -1174,8 +1097,9 @@ SmallDialogState* smallDialogState(HWND h){return (SmallDialogState*)GetWindowLo
 
 void updateSmallDialogFonts(HWND h) {
     auto* state=smallDialogState(h);if(!state)return;
-    HFONT body=CreateFontW(-dialogPx(h,13),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
-    HFONT heading=CreateFontW(-dialogPx(h,14),0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    const UINT dpi=uiDpi::forWindow(h);
+    HFONT body=ui::drawing::createFont(BODY_FONT,dpi);
+    HFONT heading=ui::drawing::createFont(DIALOG_HEADING_FONT,dpi);
     for(HWND child=GetWindow(h,GW_CHILD);child;child=GetWindow(child,GW_HWNDNEXT))
         SendMessageW(child,WM_SETFONT,(WPARAM)(GetDlgCtrlID(child)==SMALL_DIALOG_LABEL?heading:body),TRUE);
     if(state->body)DeleteObject(state->body);if(state->heading)DeleteObject(state->heading);
@@ -1202,10 +1126,8 @@ void paintSmallDialog(HWND h,HDC dc,bool picker) {
     RECT divider{0,footer.top,client.right,footer.top+std::max(1,dialogPx(h,1))};FillRect(dc,&divider,gBorderBrush);
     if(!picker){
         RECT field{dialogPx(h,28),dialogPx(h,66),client.right-dialogPx(h,28),dialogPx(h,108)};
-        HPEN pen=CreatePen(PS_SOLID,std::max(1,dialogPx(h,1)),GetFocus()==GetDlgItem(h,IDC_PROMPT_EDIT)?COLOR_ACCENT:RGB(211,219,230));
-        auto oldPen=(HPEN)SelectObject(dc,pen);auto oldBrush=(HBRUSH)SelectObject(dc,gWhiteBrush);
-        RoundRect(dc,field.left,field.top,field.right,field.bottom,dialogPx(h,9),dialogPx(h,9));
-        SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);
+        ui::drawing::roundedRect(dc,field,COLOR_WHITE,fieldBorder(GetFocus()==GetDlgItem(h,IDC_PROMPT_EDIT),false),
+                                 dialogPx(h,FIELD_DIAMETER),std::max(1,dialogPx(h,1)));
     }
 }
 LRESULT CALLBACK smallDialogInputProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR) {
@@ -1218,16 +1140,14 @@ void paintSmallDialogCombo(HWND h,HDC dc) {
     RECT rect{};GetClientRect(h,&rect);
     rect.bottom=std::min((int)rect.bottom,(int)SendMessageW(h,CB_GETITEMHEIGHT,(WPARAM)-1,0)+dialogPx(h,5));
     bool focused=GetFocus()==h,hot=GetWindowLongPtrW(h,GWLP_USERDATA)!=0;
-    HBRUSH background=CreateSolidBrush(RGB(255,255,255));HPEN border=CreatePen(PS_SOLID,std::max(1,dialogPx(h,1)),focused?COLOR_ACCENT:(hot?RGB(196,205,217):RGB(211,219,230)));
-    auto oldBrush=(HBRUSH)SelectObject(dc,background);auto oldPen=(HPEN)SelectObject(dc,border);
-    RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,dialogPx(h,9),dialogPx(h,9));
-    SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(border);DeleteObject(background);
+    ui::drawing::roundedRect(dc,rect,COLOR_WHITE,fieldBorder(focused,hot),
+                             dialogPx(h,FIELD_DIAMETER),std::max(1,dialogPx(h,1)));
     wstring label=selectedComboText(h);
     auto font=(HFONT)SendMessageW(h,WM_GETFONT,0,0);auto oldFont=(HFONT)SelectObject(dc,font?font:gUiFont);
     SetBkMode(dc,TRANSPARENT);SetTextColor(dc,COLOR_PRIMARY);
     RECT textRect=rect;textRect.left+=dialogPx(h,12);textRect.right-=dialogPx(h,30);
     DrawTextW(dc,label.c_str(),-1,&textRect,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(dc,oldFont);
-    HPEN arrow=CreatePen(PS_SOLID,std::max(1,dialogPx(h,1)),COLOR_SECONDARY);oldPen=(HPEN)SelectObject(dc,arrow);
+    HPEN arrow=CreatePen(PS_SOLID,std::max(1,dialogPx(h,1)),COLOR_SECONDARY);auto oldPen=(HPEN)SelectObject(dc,arrow);
     int cx=rect.right-dialogPx(h,16),cy=(rect.top+rect.bottom)/2;
     MoveToEx(dc,cx-dialogPx(h,4),cy-dialogPx(h,1),nullptr);LineTo(dc,cx,cy+dialogPx(h,3));LineTo(dc,cx+dialogPx(h,4),cy-dialogPx(h,1));
     SelectObject(dc,oldPen);DeleteObject(arrow);
@@ -1247,21 +1167,16 @@ void paintSmallDialogButton(HWND h,HDC dc) {
     RECT rect{};GetClientRect(h,&rect);FillRect(dc,&rect,gSidebarBrush);
     bool primary=GetDlgCtrlID(h)==IDOK,pressed=(SendMessageW(h,BM_GETSTATE,0,0)&BST_PUSHED)!=0;
     bool hot=GetWindowLongPtrW(h,GWLP_USERDATA)!=0,focused=GetFocus()==h;
-    COLORREF background=primary?(pressed?RGB(29,78,216):(hot?RGB(32,87,218):COLOR_ACCENT)):(pressed?RGB(235,239,245):(hot?RGB(244,246,249):RGB(255,255,255)));
-    COLORREF border=primary?background:(focused?COLOR_ACCENT:(hot?RGB(196,205,217):COLOR_BORDER));
-    HPEN pen=CreatePen(PS_SOLID,std::max(1,dialogPx(h,1)),border);HBRUSH brush=CreateSolidBrush(background);
-    auto oldPen=(HPEN)SelectObject(dc,pen);auto oldBrush=(HBRUSH)SelectObject(dc,brush);
-    RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,dialogPx(h,8),dialogPx(h,8));
-    SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(brush);DeleteObject(pen);
+    const auto colors=buttonColors(primary ? ButtonVariant::Primary : ButtonVariant::Dialog,
+                                   {hot,pressed,false,focused});
+    const int stroke=std::max(1,dialogPx(h,1));
+    ui::drawing::roundedRect(dc,rect,colors.fill,colors.border,dialogPx(h,BUTTON_DIAMETER),stroke);
     wchar_t label[64]{};GetWindowTextW(h,label,64);auto font=(HFONT)SendMessageW(h,WM_GETFONT,0,0);
-    auto oldFont=(HFONT)SelectObject(dc,font?font:gUiFont);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,primary?RGB(255,255,255):COLOR_PRIMARY);
+    auto oldFont=(HFONT)SelectObject(dc,font?font:gUiFont);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,colors.text);
     DrawTextW(dc,label,-1,&rect,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,oldFont);
     if(focused&&!(SendMessageW(h,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)){
         RECT ring=rect;InflateRect(&ring,-dialogPx(h,3),-dialogPx(h,3));
-        HPEN focusPen=CreatePen(PS_SOLID,std::max(1,dialogPx(h,1)),primary?RGB(255,255,255):COLOR_ACCENT);
-        oldPen=(HPEN)SelectObject(dc,focusPen);oldBrush=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
-        RoundRect(dc,ring.left,ring.top,ring.right,ring.bottom,dialogPx(h,6),dialogPx(h,6));
-        SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(focusPen);
+        ui::drawing::focusRing(dc,ring,primary?COLOR_WHITE:COLOR_ACCENT,dialogPx(h,FOCUS_DIAMETER),stroke);
     }
 }
 LRESULT CALLBACK smallDialogButtonProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR) {
@@ -1306,7 +1221,7 @@ LRESULT CALLBACK promptProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if(message==WM_ERASEBKGND)return 1;
     if(message==WM_PRINTCLIENT){paintSmallDialog(h,(HDC)w,false);return 0;}
     if(message==WM_PAINT){PAINTSTRUCT paint{};HDC dc=BeginPaint(h,&paint);paintSmallDialog(h,dc,false);EndPaint(h,&paint);return 0;}
-    if(message==WM_CTLCOLORSTATIC||message==WM_CTLCOLOREDIT){SetBkMode((HDC)w,message==WM_CTLCOLORSTATIC?TRANSPARENT:OPAQUE);SetBkColor((HDC)w,RGB(255,255,255));SetTextColor((HDC)w,COLOR_PRIMARY);return (LRESULT)gWhiteBrush;}
+    if(message==WM_CTLCOLORSTATIC||message==WM_CTLCOLOREDIT){SetBkMode((HDC)w,message==WM_CTLCOLORSTATIC?TRANSPARENT:OPAQUE);SetBkColor((HDC)w,COLOR_WHITE);SetTextColor((HDC)w,COLOR_PRIMARY);return (LRESULT)gWhiteBrush;}
     if(message==WM_NCDESTROY){destroySmallDialogState(h);return DefWindowProcW(h,message,w,l);}
     if(message==WM_CLOSE){DestroyWindow(h);return 0;}return DefWindowProcW(h,message,w,l);
 }
@@ -1350,7 +1265,7 @@ LRESULT CALLBACK folderPickerProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if(message==WM_ERASEBKGND)return 1;
     if(message==WM_PRINTCLIENT){paintSmallDialog(h,(HDC)w,true);return 0;}
     if(message==WM_PAINT){PAINTSTRUCT paint{};HDC dc=BeginPaint(h,&paint);paintSmallDialog(h,dc,true);EndPaint(h,&paint);return 0;}
-    if(message==WM_CTLCOLORSTATIC||message==WM_CTLCOLORLISTBOX){SetBkMode((HDC)w,message==WM_CTLCOLORSTATIC?TRANSPARENT:OPAQUE);SetBkColor((HDC)w,RGB(255,255,255));SetTextColor((HDC)w,COLOR_PRIMARY);return (LRESULT)gWhiteBrush;}
+    if(message==WM_CTLCOLORSTATIC||message==WM_CTLCOLORLISTBOX){SetBkMode((HDC)w,message==WM_CTLCOLORSTATIC?TRANSPARENT:OPAQUE);SetBkColor((HDC)w,COLOR_WHITE);SetTextColor((HDC)w,COLOR_PRIMARY);return (LRESULT)gWhiteBrush;}
     if(message==WM_NCDESTROY){destroySmallDialogState(h);return DefWindowProcW(h,message,w,l);}
     if(message==WM_CLOSE){DestroyWindow(h);return 0;}
     return DefWindowProcW(h,message,w,l);
@@ -1474,14 +1389,13 @@ bool contextActionEnabled(int row) {
 void drawOverflowRow(const DRAWITEMSTRUCT& draw) {
     if(draw.itemID==(UINT)-1)return;
     RECT row=draw.rcItem;
-    int width=row.right-row.left,height=row.bottom-row.top;
-    HDC dc=CreateCompatibleDC(draw.hDC);
-    HBITMAP bitmap=CreateCompatibleBitmap(draw.hDC,width,height);
-    auto previous=SelectObject(dc,bitmap);
-    int saved=SaveDC(dc);SetViewportOrgEx(dc,-row.left,-row.top,nullptr);
+    if(IsRectEmpty(&row))return;
+    ui::drawing::PaintBuffer buffer(draw.hDC,row);
+    HDC dc=buffer.context();
+    int saved=SaveDC(dc);
     FillRect(dc,&row,gWhiteBrush);SetBkMode(dc,TRANSPARENT);
     if((draw.itemState&ODS_SELECTED)&&(!gMenuContext||contextActionEnabled(draw.itemID))){
-        RECT hover=row;InflateRect(&hover,-px(4),-px(2));fillRoundRect(dc,hover,COLOR_HOVER,6);
+        RECT hover=row;InflateRect(&hover,-px(4),-px(2));fillRoundRect(dc,hover,COLOR_HOVER,HOVER_DIAMETER);
     }
     RECT label=row;label.left+=px(14);label.right-=px(12);
     if(draw.itemID<gOverflowRows.size()){
@@ -1498,12 +1412,11 @@ void drawOverflowRow(const DRAWITEMSTRUCT& draw) {
         DrawTextW(dc,L"×",1,&cross,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
     }else{
         if(!gMenuContext&&draw.itemID==gOverflowRows.size()){RECT line=row;line.bottom=line.top+1;FillRect(dc,&line,gBorderBrush);}
-        SelectObject(dc,gUiFont);SetTextColor(dc,gMenuContext&&!contextActionEnabled(draw.itemID)?RGB(155,163,175):COLOR_SECONDARY);
+        SelectObject(dc,gUiFont);SetTextColor(dc,gMenuContext&&!contextActionEnabled(draw.itemID)?COLOR_MENU_DISABLED:COLOR_SECONDARY);
         wchar_t text[32]{};SendMessageW(draw.hwndItem,LB_GETTEXT,draw.itemID,(LPARAM)text);
         DrawTextW(dc,text,-1,&label,DT_SINGLELINE|DT_VCENTER);
     }
-    BitBlt(draw.hDC,row.left,row.top,width,height,dc,row.left,row.top,SRCCOPY);
-    RestoreDC(dc,saved);SelectObject(dc,previous);DeleteObject(bitmap);DeleteDC(dc);
+    RestoreDC(dc,saved);
 }
 void activateOverflowRow(HWND h,int row,bool close) {
     if(row<0||row>=SendMessageW(h,LB_GETCOUNT,0,0))return;
@@ -1624,7 +1537,7 @@ void showTabList(RECT anchor,int context=-1,bool focusList=true,HWND reuse=nullp
         if(gOverflowRows.empty()){if(reuse)DestroyWindow(reuse);return;}
     }
     MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromWindow(gWindow,MONITOR_DEFAULTTONEAREST),&monitor);
-    RECT work=monitor.rcWork;int rowHeight=px(34);
+    RECT work=monitor.rcWork;int rowHeight=px(MENU_ROW_HEIGHT);
     int width=std::min<int>(px(context>=0?184:330),work.right-work.left);
     int space=std::max(anchor.top-work.top,work.bottom-anchor.bottom);
     int height=std::min<int>((context>=0?4:(int)gOverflowRows.size()+3)*rowHeight+2*px(TAB_POPUP_RADIUS),space);
@@ -1678,14 +1591,11 @@ LRESULT CALLBACK requestTabsProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR 
     // geometry, but render both the screen and print path with our own strip.
     if(message==WM_PRINTCLIENT){paintRequestTabs(h,(HDC)w);return 0;}
     if(message==WM_PAINT){
-        PAINTSTRUCT paint{};HDC dc=BeginPaint(h,&paint);RECT client{};GetClientRect(h,&client);
-        RECT dirty=paint.rcPaint;int width=dirty.right-dirty.left,height=dirty.bottom-dirty.top;
-        if(width>0&&height>0){
-            HDC buffer=CreateCompatibleDC(dc);HBITMAP bitmap=CreateCompatibleBitmap(dc,width,height);HGDIOBJ oldBitmap=SelectObject(buffer,bitmap);
-            SetViewportOrgEx(buffer,-dirty.left,-dirty.top,nullptr);IntersectClipRect(buffer,dirty.left,dirty.top,dirty.right,dirty.bottom);
-            paintRequestTabs(h,buffer);
-            BitBlt(dc,dirty.left,dirty.top,width,height,buffer,dirty.left,dirty.top,SRCCOPY);
-            SelectObject(buffer,oldBitmap);DeleteObject(bitmap);DeleteDC(buffer);
+        PAINTSTRUCT paint{};
+        HDC dc=BeginPaint(h,&paint);
+        if(!IsRectEmpty(&paint.rcPaint)){
+            ui::drawing::PaintBuffer buffer(dc,paint.rcPaint);
+            paintRequestTabs(h,buffer.context());
         }
         EndPaint(h,&paint);return 0;
     }
@@ -1721,7 +1631,7 @@ void paintEntryHeader(HWND header,HDC dc) {
     RECT client{};GetClientRect(header,&client);FillRect(dc,&client,gSidebarBrush);
     int saved=SaveDC(dc);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,COLOR_SECONDARY);SelectObject(dc,gUiFont);
     for(int column=1;column<=4;++column){
-        RECT cell{};Header_GetItemRect(header,column,&cell);cell.left+=px(12);cell.right-=px(12);
+        RECT cell{};Header_GetItemRect(header,column,&cell);cell.left+=px(CELL_PADDING);cell.right-=px(CELL_PADDING);
         wchar_t text[32]{};HDITEMW item{};item.mask=HDI_TEXT;item.pszText=text;item.cchTextMax=(int)std::size(text);Header_GetItem(header,column,&item);
         DrawTextW(dc,text,-1,&cell,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
     }
@@ -2078,7 +1988,7 @@ wstring codeEditorText(HWND editor) {
 wstring responseText(){return codeEditorText(gResponseBody);}
 void updateCodeEditorInsets(HWND editor) {
     RECT rect{};GetClientRect(editor,&rect);
-    rect.left+=px(12);rect.top+=px(9);rect.right=std::max(rect.left+1,rect.right-px(12));rect.bottom=std::max(rect.top+1,rect.bottom-px(9));
+    rect.left+=px(EDITOR_PADDING_X);rect.top+=px(EDITOR_PADDING_Y);rect.right=std::max(rect.left+1,rect.right-px(EDITOR_PADDING_X));rect.bottom=std::max(rect.top+1,rect.bottom-px(EDITOR_PADDING_Y));
     SendMessageW(editor,EM_SETRECTNP,0,(LPARAM)&rect);
 }
 template<class Text>
@@ -2518,8 +2428,8 @@ LRESULT drawEntryList(NMLVCUSTOMDRAW* draw) {
     bool placeholder=isEntryPlaceholder(row),checked=ListView_GetCheckState(gKvList,row)!=FALSE;
     bool focused=GetFocus()==gKvList&&row==ListView_GetNextItem(gKvList,-1,LVNI_SELECTED);
     bool editing=gCellEditor&&row==gEditRow,hot=row==gEntryHotRow;
-    COLORREF background=focused||editing?COLOR_ENTRY_EDIT:(hot?RGB(248,250,253):RGB(255,255,255));
-    HBRUSH brush=CreateSolidBrush(background);FillRect(dc,&bounds,brush);DeleteObject(brush);SetBkMode(dc,TRANSPARENT);
+    COLORREF background=focused||editing?COLOR_ENTRY_EDIT:(hot?COLOR_ROW_HOT:COLOR_WHITE);
+    ui::drawing::solidRect(dc,bounds,background);SetBkMode(dc,TRANSPARENT);
     for(int column=0;column<6;++column){
         RECT cell=entryCellBounds(row,column);if(!RectVisible(dc,&cell))continue;
         int cellState=SaveDC(dc);IntersectClipRect(dc,cell.left,cell.top,cell.right,cell.bottom);
@@ -2530,37 +2440,38 @@ LRESULT drawEntryList(NMLVCUSTOMDRAW* draw) {
                 MoveToEx(dc,cx-px(4),cy,nullptr);LineTo(dc,cx+px(4)+1,cy);MoveToEx(dc,cx,cy-px(4),nullptr);LineTo(dc,cx,cy+px(4)+1);SelectObject(dc,old);DeleteObject(pen);
             }else{
                 RECT box{cx-px(7),cy-px(7),cx+px(7),cy+px(7)};
-                HBRUSH boxBrush=CreateSolidBrush(checked?RGB(235,242,255):RGB(255,255,255));HPEN pen=CreatePen(PS_SOLID,1,checked?RGB(161,189,244):RGB(199,207,218));
-                auto oldBrush=SelectObject(dc,boxBrush),oldPen=SelectObject(dc,pen);RoundRect(dc,box.left,box.top,box.right,box.bottom,px(4),px(4));SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(boxBrush);DeleteObject(pen);
-                if(checked){pen=CreatePen(PS_SOLID,px(1),COLOR_ACCENT);oldPen=SelectObject(dc,pen);MoveToEx(dc,cx-px(4),cy,nullptr);LineTo(dc,cx-px(1),cy+px(3));LineTo(dc,cx+px(4),cy-px(3));SelectObject(dc,oldPen);DeleteObject(pen);}
+                ui::drawing::roundedRect(dc,box,checked?COLOR_CHECKED_FACE:COLOR_WHITE,
+                                         checked?COLOR_CHECKED_EDGE:COLOR_UNCHECKED_EDGE,px(CHECKBOX_DIAMETER));
+                if(checked){HPEN pen=CreatePen(PS_SOLID,px(1),COLOR_ACCENT);auto oldPen=SelectObject(dc,pen);MoveToEx(dc,cx-px(4),cy,nullptr);LineTo(dc,cx-px(1),cy+px(3));LineTo(dc,cx+px(4),cy-px(3));SelectObject(dc,oldPen);DeleteObject(pen);}
             }
         }else if(column==5){
             if(!placeholder&&(hot||focused||editing)){
                 bool deleteHot=hot&&gEntryHotColumn==5;RECT button{cx-px(11),cy-px(11),cx+px(11),cy+px(11)};
-                if(deleteHot)fillRoundRect(dc,button,RGB(254,237,237),6);
-                HPEN pen=CreatePen(PS_SOLID,px(1),deleteHot?RGB(207,65,65):COLOR_SECONDARY);auto old=SelectObject(dc,pen);
+                if(deleteHot)fillRoundRect(dc,button,COLOR_DELETE_HOT,HOVER_DIAMETER);
+                HPEN pen=CreatePen(PS_SOLID,px(1),deleteHot?COLOR_DELETE_ICON:COLOR_SECONDARY);auto old=SelectObject(dc,pen);
                 MoveToEx(dc,cx-px(3),cy-px(3),nullptr);LineTo(dc,cx+px(3)+1,cy+px(3)+1);MoveToEx(dc,cx+px(3),cy-px(3),nullptr);LineTo(dc,cx-px(3)-1,cy+px(3)+1);SelectObject(dc,old);DeleteObject(pen);
             }
         }else{
-            cell.left+=px(12);cell.right-=px(12);wstring text=entryCellText(row,column);COLORREF color=checked?COLOR_PRIMARY:RGB(139,149,164);
+            cell.left+=px(CELL_PADDING);cell.right-=px(CELL_PADDING);wstring text=entryCellText(row,column);COLORREF color=checked?COLOR_PRIMARY:COLOR_ROW_DISABLED;
             SelectObject(dc,gUiFont);
             if(placeholder){if(column==1){text=gEditorPage==1?L"添加请求头…":L"添加参数…";color=COLOR_ACCENT;}else text.clear();}
             else if(column==3&&!text.empty()){
-                COLORREF tint=RGB(243,245,248);color=RGB(94,111,133);
-                if(_wcsicmp(text.c_str(),L"number")==0){tint=RGB(237,243,255);color=RGB(77,112,177);}
-                else if(_wcsicmp(text.c_str(),L"file")==0){tint=RGB(255,246,229);color=RGB(157,113,48);}
-                if(!checked){tint=RGB(247,248,250);color=RGB(139,149,164);}
+                COLORREF tint=COLOR_TYPE_FACE;color=COLOR_TYPE_TEXT;
+                if(_wcsicmp(text.c_str(),L"number")==0){tint=COLOR_NUMBER_FACE;color=COLOR_NUMBER_TEXT;}
+                else if(_wcsicmp(text.c_str(),L"file")==0){tint=COLOR_FILE_FACE;color=COLOR_FILE_TEXT;}
+                if(!checked){tint=COLOR_SIDEBAR;color=COLOR_ROW_DISABLED;}
                 SelectObject(dc,gEntryTypeFont);SIZE size{};GetTextExtentPoint32W(dc,text.c_str(),(int)text.size(),&size);
                 RECT badge{cell.left,cy-px(10),std::min(cell.right,cell.left+size.cx+px(16)),cy+px(10)};
-                if(badge.right>badge.left){fillRoundRect(dc,badge,tint,6);cell=badge;cell.left+=px(8);cell.right-=px(8);}
-            }else if(column==4)color=checked?COLOR_SECONDARY:RGB(139,149,164);
-            else if(column==2&&text.empty()){text=L"—";color=RGB(185,194,206);}
+                if(badge.right>badge.left){fillRoundRect(dc,badge,tint,TYPE_BADGE_DIAMETER);cell=badge;cell.left+=px(8);cell.right-=px(8);}
+            }else if(column==4)color=checked?COLOR_SECONDARY:COLOR_ROW_DISABLED;
+            else if(column==2&&text.empty()){text=L"—";color=COLOR_EMPTY_VALUE;}
             SetTextColor(dc,color);DrawTextW(dc,text.c_str(),(int)text.size(),&cell,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         }
         RestoreDC(dc,cellState);
     }
-    RECT line{bounds.left+px(12),bounds.bottom-1,bounds.right-px(12),bounds.bottom};HBRUSH lineBrush=CreateSolidBrush(RGB(239,242,246));FillRect(dc,&line,lineBrush);DeleteObject(lineBrush);
-    if(editing){RECT cell=entryCellBounds(row,gEditColumn);RECT underline{cell.left+px(12),cell.bottom-px(3),cell.right-px(12),cell.bottom-px(2)};FillRect(dc,&underline,gAccentBrush);}
+    RECT line{bounds.left+px(CELL_PADDING),bounds.bottom-1,bounds.right-px(CELL_PADDING),bounds.bottom};
+    ui::drawing::solidRect(dc,line,COLOR_ROW_SEPARATOR);
+    if(editing){RECT cell=entryCellBounds(row,gEditColumn);RECT underline{cell.left+px(CELL_PADDING),cell.bottom-px(3),cell.right-px(CELL_PADDING),cell.bottom-px(2)};FillRect(dc,&underline,gAccentBrush);}
     if(focused){RECT cell=entryCellBounds(row,gFocusedEntryColumn);InflateRect(&cell,-px(3),-px(3));drawFocusRing(dc,cell);}
     RestoreDC(dc,saved);return CDRF_SKIPDEFAULT;
 }
@@ -2667,7 +2578,7 @@ void paintResponseHeader(HWND header,HDC dc) {
     int saved=SaveDC(dc);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,COLOR_SECONDARY);SelectObject(dc,gUiFont);
     for(int column=0;column<Header_GetItemCount(header);++column){
         RECT cell{};if(!Header_GetItemRect(header,column,&cell))continue;
-        cell.left+=px(12);cell.right-=px(12);
+        cell.left+=px(CELL_PADDING);cell.right-=px(CELL_PADDING);
         wchar_t label[32]{};HDITEMW item{};item.mask=HDI_TEXT;item.pszText=label;item.cchTextMax=(int)std::size(label);
         if(Header_GetItem(header,column,&item))DrawTextW(dc,label,-1,&cell,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
     }
@@ -2703,21 +2614,21 @@ LRESULT drawResponseHeaders(NMLVCUSTOMDRAW* draw) {
     HWND list=draw->nmcd.hdr.hwndFrom;int row=(int)draw->nmcd.dwItemSpec;HDC dc=draw->nmcd.hdc;
     RECT bounds{};if(!ListView_GetItemRect(list,row,&bounds,LVIR_BOUNDS))return CDRF_DODEFAULT;
     int saved=SaveDC(dc);bool selected=(ListView_GetItemState(list,row,LVIS_SELECTED)&LVIS_SELECTED)!=0;
-    COLORREF background=selected?RGB(242,247,255):((draw->nmcd.uItemState&CDIS_HOT)?RGB(248,250,253):RGB(255,255,255));
-    HBRUSH brush=CreateSolidBrush(background);FillRect(dc,&bounds,brush);DeleteObject(brush);SetBkMode(dc,TRANSPARENT);
+    COLORREF background=selected?COLOR_ENTRY_EDIT:((draw->nmcd.uItemState&CDIS_HOT)?COLOR_ROW_HOT:COLOR_WHITE);
+    ui::drawing::solidRect(dc,bounds,background);SetBkMode(dc,TRANSPARENT);
     HWND header=ListView_GetHeader(list);
     for(int column=0;column<2;++column){
         RECT cell{};if(!ListView_GetSubItemRect(list,row,column,LVIR_BOUNDS,&cell))continue;
         if(column==0){RECT first{};Header_GetItemRect(header,0,&first);MapWindowPoints(header,list,(POINT*)&first,2);cell.left=first.left;cell.right=first.right;}
         int cellSaved=SaveDC(dc);IntersectClipRect(dc,cell.left,cell.top,cell.right,cell.bottom);
-        cell.left+=px(12);cell.right-=px(12);wstring value=listCellText(list,row,column);
+        cell.left+=px(CELL_PADDING);cell.right-=px(CELL_PADDING);wstring value=listCellText(list,row,column);
         if(column==0){SelectObject(dc,gTreeFolderFont);SetTextColor(dc,COLOR_PRIMARY);}
-        else {SelectObject(dc,gUiFont);if(value.empty()){value=L"—";SetTextColor(dc,RGB(185,194,206));}else SetTextColor(dc,COLOR_SECONDARY);}
+        else {SelectObject(dc,gUiFont);if(value.empty()){value=L"—";SetTextColor(dc,COLOR_EMPTY_VALUE);}else SetTextColor(dc,COLOR_SECONDARY);}
         DrawTextW(dc,value.c_str(),(int)value.size(),&cell,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
         RestoreDC(dc,cellSaved);
     }
-    RECT client{};GetClientRect(list,&client);RECT line{client.left+px(12),bounds.bottom-1,client.right-px(12),bounds.bottom};
-    if(line.right>line.left){HBRUSH separator=CreateSolidBrush(RGB(239,242,246));FillRect(dc,&line,separator);DeleteObject(separator);}
+    RECT client{};GetClientRect(list,&client);RECT line{client.left+px(CELL_PADDING),bounds.bottom-1,client.right-px(CELL_PADDING),bounds.bottom};
+    if(line.right>line.left)ui::drawing::solidRect(dc,line,COLOR_ROW_SEPARATOR);
     if(selected&&GetFocus()==list&&!(SendMessageW(list,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)){
         RECT focus=bounds;InflateRect(&focus,-px(3),-px(3));drawFocusRing(dc,focus);
     }
@@ -2856,9 +2767,9 @@ LRESULT CALLBACK responseFindPanelProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if(message==WM_ERASEBKGND)return 1;
     if(message==WM_PAINT){
         PAINTSTRUCT paint{};HDC dc=BeginPaint(h,&paint);RECT rect{};GetClientRect(h,&rect);FillRect(dc,&rect,gWhiteBrush);
-        HPEN border=CreatePen(PS_SOLID,px(1),GetFocus()==gResponseFindEdit?COLOR_ACCENT:RGB(211,219,230));auto oldPen=(HPEN)SelectObject(dc,border);auto oldBrush=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
-        RoundRect(dc,rect.left,rect.top,rect.right,rect.bottom,px(9),px(9));SelectObject(dc,oldPen);DeleteObject(border);
-        HPEN icon=CreatePen(PS_SOLID,px(1),COLOR_SECONDARY);oldPen=(HPEN)SelectObject(dc,icon);
+        ui::drawing::focusRing(dc,rect,fieldBorder(GetFocus()==gResponseFindEdit,false),px(FIELD_DIAMETER),px(1));
+        auto oldBrush=SelectObject(dc,GetStockObject(NULL_BRUSH));
+        HPEN icon=CreatePen(PS_SOLID,px(1),COLOR_SECONDARY);auto oldPen=(HPEN)SelectObject(dc,icon);
         int x=px(8),y=(rect.bottom-px(10))/2;Ellipse(dc,x,y,x+px(9),y+px(9));MoveToEx(dc,x+px(8),y+px(8),nullptr);LineTo(dc,x+px(13),y+px(13));
         SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(icon);EndPaint(h,&paint);return 0;
     }
@@ -2921,7 +2832,7 @@ void editListCell(int row,int column,bool keyboard) {
         bounds.left,bounds.top,bounds.right-bounds.left,combo?px(180):bounds.bottom-bounds.top,gWindow,nullptr,gInstance,nullptr);
     if(!gCellEditor)return;applyFont(gCellEditor,font);
     if(combo){
-        SendMessageW(gCellEditor,CB_SETITEMHEIGHT,(WPARAM)-1,metrics.tmHeight);SendMessageW(gCellEditor,CB_SETITEMHEIGHT,0,px(26));SendMessageW(gCellEditor,CB_SETDROPPEDWIDTH,px(112),0);
+        SendMessageW(gCellEditor,CB_SETITEMHEIGHT,(WPARAM)-1,metrics.tmHeight);SendMessageW(gCellEditor,CB_SETITEMHEIGHT,0,px(COMBO_ROW_HEIGHT));SendMessageW(gCellEditor,CB_SETDROPPEDWIDTH,px(112),0);
         RECT editor{};GetWindowRect(gCellEditor,&editor);SetWindowPos(gCellEditor,nullptr,bounds.left,(bounds.top+bounds.bottom-(editor.bottom-editor.top))/2,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
     }
     else SendMessageW(gCellEditor,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
@@ -2930,7 +2841,7 @@ void editListCell(int row,int column,bool keyboard) {
     SetWindowSubclass(gCellEditor,cellEditorProc,1,0);
     HWND input=gCellEditor;if(combo){COMBOBOXINFO info{sizeof(info)};if(GetComboBoxInfo(gCellEditor,&info)){
         input=info.hwndItem;SetWindowSubclass(input,cellEditorProc,1,0);RECT client{};GetClientRect(gCellEditor,&client);
-        SetWindowPos(input,nullptr,px(12),(client.bottom-metrics.tmHeight)/2,std::max(1,(int)client.right-px(36)),metrics.tmHeight,SWP_NOZORDER|SWP_NOACTIVATE);
+        SetWindowPos(input,nullptr,px(CELL_PADDING),(client.bottom-metrics.tmHeight)/2,std::max(1,(int)client.right-px(36)),metrics.tmHeight,SWP_NOZORDER|SWP_NOACTIVATE);
         SendMessageW(input,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,0);
     }}
     SendMessageW(input,EM_SETLIMITTEXT,0,0);SetWindowPos(gCellEditor,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
@@ -2967,7 +2878,7 @@ struct ToolbarMenuRow {
     bool enabled=true;
     bool separator=false;
     bool addressEntry=false;
-    int height() const {return px(34);}
+    int height() const {return px(MENU_ROW_HEIGHT);}
 };
 HWND gToolbarList{};
 std::vector<ToolbarMenuRow> gToolbarRows;
@@ -2982,13 +2893,13 @@ void drawToolbarMenuRow(const DRAWITEMSTRUCT& item) {
     FillRect(dc,&rect,gWhiteBrush);
     if(row.separator){RECT line=rect;line.bottom=line.top+1;FillRect(dc,&line,gBorderBrush);}
     RECT hover=rect;InflateRect(&hover,-px(4),-px(2));
-    if(row.enabled&&(item.itemState&ODS_SELECTED))fillRoundRect(dc,hover,COLOR_HOVER,6);
+    if(row.enabled&&(item.itemState&ODS_SELECTED))fillRoundRect(dc,hover,COLOR_HOVER,HOVER_DIAMETER);
     int cy=(rect.top+rect.bottom)/2;
     rect.left+=px(14);rect.right-=px(12);
     SetBkMode(dc,TRANSPARENT);SelectObject(dc,gUiFont);
     if(row.addressEntry&&row.command!=2){
         RECT mark=rect;mark.right=mark.left+px(18);
-        SetTextColor(dc,row.current?RGB(116,87,196):COLOR_SECONDARY);
+        SetTextColor(dc,row.current?COLOR_ENV_CURRENT:COLOR_SECONDARY);
         DrawTextW(dc,row.current?L"●":L"○",1,&mark,DT_SINGLELINE|DT_VCENTER);
         rect.left=mark.right+px(4);
         if(!row.host.empty()){
@@ -3003,7 +2914,7 @@ void drawToolbarMenuRow(const DRAWITEMSTRUCT& item) {
     }
     if(row.current){
         RECT check=rect;check.left=check.right-px(16);
-        SetTextColor(dc,RGB(106,80,178));
+        SetTextColor(dc,COLOR_ENV_LABEL);
         DrawTextW(dc,L"✓",1,&check,DT_SINGLELINE|DT_RIGHT|DT_VCENTER);
     }
     rect.right-=px(22);
@@ -3012,7 +2923,7 @@ void drawToolbarMenuRow(const DRAWITEMSTRUCT& item) {
         drawEnvironmentBadge(dc,badge,row.label);
         rect.left=badge.right+px(7);
     }
-    SetTextColor(dc,row.enabled?(row.host.empty()?COLOR_SECONDARY:COLOR_PRIMARY):RGB(155,163,175));
+    SetTextColor(dc,row.enabled?(row.host.empty()?COLOR_SECONDARY:COLOR_PRIMARY):COLOR_MENU_DISABLED);
     DrawTextW(dc,row.label.c_str(),-1,&rect,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
     RestoreDC(dc,state);
 }
@@ -3357,7 +3268,7 @@ LRESULT CALLBACK urlProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PT
     if(message==WM_SETFOCUS||message==WM_KILLFOCUS){InvalidateRect(gMethod,nullptr,FALSE);InvalidateRect(gUrlFrame,nullptr,FALSE);InvalidateRect(h,nullptr,FALSE);}
     LRESULT result=DefSubclassProc(h,message,w,l);
     if(message==WM_PAINT&&GetFocus()!=h&&GetWindowTextLengthW(h)==0){
-        HDC dc=GetDC(h);RECT textRect{};SendMessageW(h,EM_GETRECT,0,(LPARAM)&textRect);HGDIOBJ oldFont=SelectObject(dc,gCodeFont);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(156,163,175));
+        HDC dc=GetDC(h);RECT textRect{};SendMessageW(h,EM_GETRECT,0,(LPARAM)&textRect);HGDIOBJ oldFont=SelectObject(dc,gCodeFont);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,COLOR_DISABLED_TEXT);
         DrawTextW(dc,L"https://api.example.com",-1,&textRect,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,oldFont);ReleaseDC(h,dc);
     }
     return result;
@@ -3422,7 +3333,7 @@ HWND createResponseEditor(int id) {
     SetWindowSubclass(editor,responseBodyProc,7,0);
     attachFlatSurface(editor);
     if(gRichEditModule){
-        SendMessageW(editor,EM_SETBKGNDCOLOR,0,RGB(248,250,252));
+        SendMessageW(editor,EM_SETBKGNDCOLOR,0,COLOR_EDITOR_FACE);
         SendMessageW(editor,EM_SETTARGETDEVICE,0,1);
         SendMessageW(editor,EM_SETUNDOLIMIT,0,0);
     }
@@ -3460,22 +3371,22 @@ void createControls() {
     TOOLINFOW saveTool{sizeof(saveTool)};saveTool.uFlags=TTF_IDISHWND|TTF_SUBCLASS;saveTool.hwnd=gWindow;saveTool.uId=(UINT_PTR)gSave;saveTool.lpszText=(LPWSTR)L"保存当前接口或用例及目录结构变更 (Ctrl+S)";SendMessageW(gSaveTooltip,TTM_ADDTOOLW,0,(LPARAM)&saveTool);
     gSend=child(L"BUTTON",L"发送",BS_OWNERDRAW,IDC_SEND);gCancel=child(L"BUTTON",L"取消",BS_OWNERDRAW,IDC_CANCEL);
     for(HWND button:{gUrlHost,gEnvironment,gEnvironmentMenu,gSave,gSaveMore,gSend,gCancel})SetWindowSubclass(button,requestToolbarButtonProc,13,0);
-    gEditorTabs=child(WC_TABCONTROLW,L"",TCS_TABS|TCS_SINGLELINE|TCS_FIXEDWIDTH,IDC_EDITOR_TABS);SendMessageW(gEditorTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(30)));for(auto label:{L"Params",L"Headers",L"Body"}){TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(LPWSTR)label;TabCtrl_InsertItem(gEditorTabs,TabCtrl_GetItemCount(gEditorTabs),&item);}
+    gEditorTabs=child(WC_TABCONTROLW,L"",TCS_TABS|TCS_SINGLELINE|TCS_FIXEDWIDTH,IDC_EDITOR_TABS);SendMessageW(gEditorTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(SECTION_TAB_HEIGHT)));for(auto label:{L"Params",L"Headers",L"Body"}){TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(LPWSTR)label;TabCtrl_InsertItem(gEditorTabs,TabCtrl_GetItemCount(gEditorTabs),&item);}
     SetWindowSubclass(gEditorTabs,sectionTabsProc,11,0);
     gKvList=child(WC_LISTVIEWW,L"",LVS_REPORT|LVS_SINGLESEL|WS_CLIPSIBLINGS,IDC_KV_LIST);ListView_SetExtendedListViewStyle(gKvList,LVS_EX_DOUBLEBUFFER|LVS_EX_CHECKBOXES|LVS_EX_LABELTIP);addListColumns(gKvList,true);
     SetWindowSubclass(gKvList,kvListProc,2,0);
     SetWindowSubclass(ListView_GetHeader(gKvList),entryHeaderProc,12,0);updateEntryMetrics();
     gBodyType=child(L"COMBOBOX",L"",CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,IDC_BODY_TYPE);
     for(auto type:{L"None",L"JSON",L"Form URL Encoded",L"Multipart Form Data",L"Raw"})SendMessageW(gBodyType,CB_ADDSTRING,0,(LPARAM)type);
-    SendMessageW(gBodyType,CB_SETITEMHEIGHT,(WPARAM)-1,px(23));SendMessageW(gBodyType,CB_SETITEMHEIGHT,0,px(26));
+    SendMessageW(gBodyType,CB_SETITEMHEIGHT,(WPARAM)-1,px(BODY_TYPE_HEIGHT));SendMessageW(gBodyType,CB_SETITEMHEIGHT,0,px(COMBO_ROW_HEIGHT));
     SetWindowSubclass(gBodyType,dropdownProc,17,0);
     gFormat=child(L"BUTTON",L"格式化",BS_OWNERDRAW,IDC_FORMAT);gCompress=child(L"BUTTON",L"压缩",BS_OWNERDRAW,IDC_COMPRESS);
     for(HWND button:{gFormat,gCompress})SetWindowSubclass(button,requestToolbarButtonProc,13,0);
     gBody=child(gRichEditModule?MSFTEDIT_CLASS:L"EDIT",L"",ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN|WS_VSCROLL|WS_HSCROLL,IDC_BODY);applyFont(gBody,gCodeFont);SendMessageW(gBody,EM_SETLIMITTEXT,2*1024*1024,0);SetWindowSubclass(gBody,bodyEditorProc,18,0);attachFlatSurface(gBody);
-    if(gRichEditModule){SendMessageW(gBody,EM_SETBKGNDCOLOR,0,RGB(248,250,252));SendMessageW(gBody,EM_SETTARGETDEVICE,0,1);SendMessageW(gBody,EM_SETEVENTMASK,0,ENM_CHANGE);}
+    if(gRichEditModule){SendMessageW(gBody,EM_SETBKGNDCOLOR,0,COLOR_EDITOR_FACE);SendMessageW(gBody,EM_SETTARGETDEVICE,0,1);SendMessageW(gBody,EM_SETEVENTMASK,0,ENM_CHANGE);}
     gBodyNone=child(L"STATIC",L"当前请求不发送请求体。",SS_CENTER,IDC_BODY_NONE);
     gValidation=child(L"STATIC",L"",SS_LEFT,IDC_VALIDATION);gSummary=child(L"STATIC",L"",SS_OWNERDRAW|SS_NOTIFY,IDC_SUMMARY);
-    gResponseTabs=child(WC_TABCONTROLW,L"",TCS_TABS|TCS_SINGLELINE|TCS_FIXEDWIDTH,IDC_RESPONSE_TABS);SendMessageW(gResponseTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(30)));for(auto label:{L"Body",L"Headers"}){TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(LPWSTR)label;TabCtrl_InsertItem(gResponseTabs,TabCtrl_GetItemCount(gResponseTabs),&item);}
+    gResponseTabs=child(WC_TABCONTROLW,L"",TCS_TABS|TCS_SINGLELINE|TCS_FIXEDWIDTH,IDC_RESPONSE_TABS);SendMessageW(gResponseTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(SECTION_TAB_HEIGHT)));for(auto label:{L"Body",L"Headers"}){TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(LPWSTR)label;TabCtrl_InsertItem(gResponseTabs,TabCtrl_GetItemCount(gResponseTabs),&item);}
     SetWindowSubclass(gResponseTabs,sectionTabsProc,11,0);
     gResponseBody=createResponseEditor(IDC_RESPONSE_BODY);
     gResponseModeDivider=child(L"STATIC",L"",SS_OWNERDRAW,IDC_RESPONSE_MODE_DIVIDER);
@@ -3539,17 +3450,17 @@ void layout(int width,int height,int previousPanelHeight) {
         if(deferred)deferred=DeferWindowPos(deferred,control,nullptr,px(x),px(y),px(w),px(h),flags);
     };
     int sidebar=std::clamp(gData.sidebarWidth,180,std::max(180,std::min(420,width-660)));int workspaceX=sidebar;int workspaceW=width-workspaceX;
-    constexpr int contentInset=10;int contentX=workspaceX+contentInset;int contentW=workspaceW-contentInset*2;
+    int contentX=workspaceX+CONTENT_INSET;int contentW=workspaceW-CONTENT_INSET*2;
     move(gSearchFrame,12,12,sidebar-64,32);move(gSearch,16,16,sidebar-72,24);move(gAddFolder,sidebar-44,12,32,32);move(gSidebarDivider,0,55,sidebar,1);move(gTree,8,64,sidebar-16,height-72);
     move(gSearchEmpty,8,92,sidebar-16,24);move(gClearSearch,(sidebar-88)/2,122,88,30);
-    constexpr int requestRowTop=REQUEST_BAR_TOP;constexpr int rowHeight=REQUEST_BAR_HEIGHT;constexpr int commandGap=10;constexpr int saveWidth=88;constexpr int saveMoreWidth=24;constexpr int sendWidth=96;
+    constexpr int requestRowTop=REQUEST_BAR_TOP;constexpr int rowHeight=REQUEST_BAR_HEIGHT;constexpr int saveWidth=88;constexpr int saveMoreWidth=24;constexpr int sendWidth=96;
     // Workspace actions stay fixed while request tabs scroll inside their own viewport.
     constexpr int environmentWidth=120,manageWidth=32;
     int tabViewportWidth=contentW-environmentWidth-manageWidth-4;
     gRequestTabViewportX=px(contentX);gRequestTabViewportWidth=px(tabViewportWidth);
     gRequestTabContentWidth=std::max(gRequestTabContentWidth,gRequestTabViewportWidth);
     move(gRequestTabs,contentX-dip(gTabClipStart),0,dip(gRequestTabContentWidth),REQUEST_TAB_HEIGHT);
-    int saveMoreX=contentX+contentW-saveMoreWidth;int saveX=saveMoreX-saveWidth;int sendX=saveX-commandGap-sendWidth;int urlX=contentX+106;int urlWidth=sendX-commandGap-urlX;
+    int saveMoreX=contentX+contentW-saveMoreWidth;int saveX=saveMoreX-saveWidth;int sendX=saveX-COMMAND_GAP-sendWidth;int urlX=contentX+106;int urlWidth=sendX-COMMAND_GAP-urlX;
     move(gMethod,contentX,requestRowTop,106,260);move(gUrlFrame,urlX,requestRowTop,urlWidth,rowHeight);auto host=textOf(gUrlHost);HDC dc=GetDC(gUrlHost);auto old=SelectObject(dc,gUiFont);SIZE extent{};
     GetTextExtentPoint32W(dc,host.c_str(),static_cast<int>(host.size()),&extent);
     SelectObject(dc,old);ReleaseDC(gUrlHost,dc);
@@ -3703,42 +3614,42 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         gWindow=h;INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_TREEVIEW_CLASSES|ICC_TAB_CLASSES|ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&controls);
         gRichEditModule=LoadLibraryW(L"Msftedit.dll");
         gDpi=uiDpi::forWindow(h);recreateFonts();
-        gSidebarBrush=CreateSolidBrush(COLOR_SIDEBAR);gWhiteBrush=CreateSolidBrush(RGB(255,255,255));gAccentBrush=CreateSolidBrush(COLOR_ACCENT);gSelectedBrush=CreateSolidBrush(COLOR_SELECTED);gHoverBrush=CreateSolidBrush(COLOR_HOVER);gBorderBrush=CreateSolidBrush(COLOR_BORDER);createControls();
-        TreeView_SetBkColor(gTree,COLOR_SIDEBAR);TreeView_SetTextColor(gTree,COLOR_PRIMARY);TreeView_SetLineColor(gTree,COLOR_BORDER);TreeView_SetItemHeight(gTree,px(30));
-        ListView_SetBkColor(gKvList,RGB(255,255,255));ListView_SetTextColor(gKvList,COLOR_PRIMARY);ListView_SetTextBkColor(gKvList,CLR_NONE);
-        ListView_SetBkColor(gResponseHeaders,RGB(255,255,255));ListView_SetTextColor(gResponseHeaders,COLOR_PRIMARY);ListView_SetTextBkColor(gResponseHeaders,CLR_NONE);
+        gSidebarBrush=CreateSolidBrush(COLOR_SIDEBAR);gWhiteBrush=CreateSolidBrush(COLOR_WHITE);gAccentBrush=CreateSolidBrush(COLOR_ACCENT);gSelectedBrush=CreateSolidBrush(COLOR_SELECTED);gHoverBrush=CreateSolidBrush(COLOR_HOVER);gBorderBrush=CreateSolidBrush(COLOR_BORDER);createControls();
+        TreeView_SetBkColor(gTree,COLOR_SIDEBAR);TreeView_SetTextColor(gTree,COLOR_PRIMARY);TreeView_SetLineColor(gTree,COLOR_BORDER);TreeView_SetItemHeight(gTree,px(TREE_ROW_HEIGHT));
+        ListView_SetBkColor(gKvList,COLOR_WHITE);ListView_SetTextColor(gKvList,COLOR_PRIMARY);ListView_SetTextBkColor(gKvList,CLR_NONE);
+        ListView_SetBkColor(gResponseHeaders,COLOR_WHITE);ListView_SetTextColor(gResponseHeaders,COLOR_PRIMARY);ListView_SetTextBkColor(gResponseHeaders,CLR_NONE);
         loadWorkspace();return 0;
     }
     case WM_SIZE:if(w!=SIZE_MINIMIZED&&LOWORD(l)>0&&HIWORD(l)>0)layout(LOWORD(l),HIWORD(l));return 0;
     case WM_GETMINMAXINFO:{auto info=(MINMAXINFO*)l;info->ptMinTrackSize.x=px(980);info->ptMinTrackSize.y=px(640);return 0;}
     case WM_DPICHANGED:{
         commitCellEditor();gEntryHotRow=gEntryHotColumn=-1;
-        gDpi=HIWORD(w);recreateFonts();for(HWND control=GetWindow(h,GW_CHILD);control;control=GetWindow(control,GW_HWNDNEXT))applyFont(control);applyFont(gUrl,gCodeFont);applyFont(gBody,gCodeFont);applyFont(gResponseBody,gCodeFont);if(gCachedEditor)applyFont(gCachedEditor,gCodeFont);applyFont(gEmptyTitle,gTitleFont);for(HWND control:{gResponseFindEdit,gResponseFindPrev,gResponseFindNext,gResponseFindClose,gFindStatus})applyFont(control);updateSearchFormatting();TreeView_SetItemHeight(gTree,px(30));
-        updateEntryMetrics();SendMessageW(gBodyType,CB_SETITEMHEIGHT,(WPARAM)-1,px(23));SendMessageW(gBodyType,CB_SETITEMHEIGHT,0,px(26));
+        gDpi=HIWORD(w);recreateFonts();for(HWND control=GetWindow(h,GW_CHILD);control;control=GetWindow(control,GW_HWNDNEXT))applyFont(control);applyFont(gUrl,gCodeFont);applyFont(gBody,gCodeFont);applyFont(gResponseBody,gCodeFont);if(gCachedEditor)applyFont(gCachedEditor,gCodeFont);applyFont(gEmptyTitle,gTitleFont);for(HWND control:{gResponseFindEdit,gResponseFindPrev,gResponseFindNext,gResponseFindClose,gFindStatus})applyFont(control);updateSearchFormatting();TreeView_SetItemHeight(gTree,px(TREE_ROW_HEIGHT));
+        updateEntryMetrics();SendMessageW(gBodyType,CB_SETITEMHEIGHT,(WPARAM)-1,px(BODY_TYPE_HEIGHT));SendMessageW(gBodyType,CB_SETITEMHEIGHT,0,px(COMBO_ROW_HEIGHT));
         sizeMethodDropdown();
         SendMessageW(gRequestTabs,TCM_SETITEMSIZE,0,MAKELPARAM(0,px(REQUEST_TAB_HEIGHT-4)));
         SendMessageW(gRequestTabs,TCM_SETPADDING,0,MAKELPARAM(px(REQUEST_TAB_HORIZONTAL_PADDING),px(4)));
         refreshRequestTabs();
 
-        SendMessageW(gEditorTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(30)));
-        SendMessageW(gResponseTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(30)));
+        SendMessageW(gEditorTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(SECTION_TAB_HEIGHT)));
+        SendMessageW(gResponseTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(SECTION_TAB_HEIGHT)));
         auto suggested=(RECT*)l;SetWindowPos(h,nullptr,suggested->left,suggested->top,suggested->right-suggested->left,suggested->bottom-suggested->top,SWP_NOZORDER|SWP_NOACTIVATE);return 0;
     }
     case WM_ERASEBKGND:{RECT client{};GetClientRect(h,&client);FillRect((HDC)w,&client,gWhiteBrush);RECT sidebar=client;sidebar.right=px(std::clamp(gData.sidebarWidth,180,420));FillRect((HDC)w,&sidebar,gSidebarBrush);return 1;}
     case WM_CTLCOLOREDIT:
         if(gCellEditor&&((HWND)l==gCellEditor||IsChild(gCellEditor,(HWND)l))){
-            HDC dc=(HDC)w;COLORREF color=gEditColumn==4?COLOR_SECONDARY:(gEditColumn==3?RGB(94,111,133):COLOR_PRIMARY);
-            if(gEditRow>=0&&!ListView_GetCheckState(gKvList,gEditRow))color=RGB(139,149,164);
+            HDC dc=(HDC)w;COLORREF color=gEditColumn==4?COLOR_SECONDARY:(gEditColumn==3?COLOR_TYPE_TEXT:COLOR_PRIMARY);
+            if(gEditRow>=0&&!ListView_GetCheckState(gKvList,gEditRow))color=COLOR_ROW_DISABLED;
             SetTextColor(dc,color);SetBkColor(dc,COLOR_ENTRY_EDIT);SetDCBrushColor(dc,COLOR_ENTRY_EDIT);return (LRESULT)GetStockObject(DC_BRUSH);
         }
-        if((HWND)l==gResponseFindEdit||(HWND)l==gSearch||(HWND)l==gBody){SetTextColor((HDC)w,COLOR_PRIMARY);SetBkColor((HDC)w,RGB(255,255,255));return (LRESULT)gWhiteBrush;}break;
-    case WM_CTLCOLORSTATIC:{HDC dc=(HDC)w;SetBkMode(dc,TRANSPARENT);if((HWND)l==gSidebarDivider){SetBkColor(dc,COLOR_BORDER);return (LRESULT)gBorderBrush;}if((HWND)l==gValidation)SetTextColor(dc,RGB(220,38,38));
-        else if((HWND)l==gFindStatus)SetTextColor(dc,!gResponseFindQuery.empty()&&gResponseSearch.matches().empty()?RGB(185,28,28):(gResponseFindWrapped?COLOR_ACCENT:COLOR_SECONDARY));
+        if((HWND)l==gResponseFindEdit||(HWND)l==gSearch||(HWND)l==gBody){SetTextColor((HDC)w,COLOR_PRIMARY);SetBkColor((HDC)w,COLOR_WHITE);return (LRESULT)gWhiteBrush;}break;
+    case WM_CTLCOLORSTATIC:{HDC dc=(HDC)w;SetBkMode(dc,TRANSPARENT);if((HWND)l==gSidebarDivider){SetBkColor(dc,COLOR_BORDER);return (LRESULT)gBorderBrush;}if((HWND)l==gValidation)SetTextColor(dc,COLOR_VALIDATION);
+        else if((HWND)l==gFindStatus)SetTextColor(dc,!gResponseFindQuery.empty()&&gResponseSearch.matches().empty()?COLOR_ERROR_TEXT:(gResponseFindWrapped?COLOR_ACCENT:COLOR_SECONDARY));
         else if((HWND)l==gBodyNone||(HWND)l==gEmptyHelp)SetTextColor(dc,COLOR_SECONDARY);
         else SetTextColor(dc,COLOR_PRIMARY);return (LRESULT)gWhiteBrush;}
     case WM_MEASUREITEM:{
         auto item=reinterpret_cast<MEASUREITEMSTRUCT*>(l);
-        if(item->CtlType==ODT_LISTBOX&&gToolbarList){item->itemHeight=px(34);return TRUE;}
+        if(item->CtlType==ODT_LISTBOX&&gToolbarList){item->itemHeight=px(MENU_ROW_HEIGHT);return TRUE;}
         break;
     }
     case WM_DRAWITEM:if(((DRAWITEMSTRUCT*)l)->CtlType==ODT_LISTBOX&&((DRAWITEMSTRUCT*)l)->hwndItem==gToolbarList){drawBufferedItem(*(DRAWITEMSTRUCT*)l,drawToolbarMenuRow);return TRUE;}

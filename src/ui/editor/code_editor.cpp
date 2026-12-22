@@ -1,4 +1,5 @@
 #include "ui/editor/code_editor.h"
+#include "ui/theme.h"
 #include <richole.h>
 #include <tom.h>
 #include <algorithm>
@@ -50,7 +51,7 @@ static void styleRange(HWND editor, bool json, COLORREF foreground, int line) {
             const size_t limit = partial ? std::min(text.size(), (size_t)endLine) : text.size();
             for (size_t i = partial ? (size_t)startLine : 0; i < limit && spans < 20000;) {
                 size_t start = i;
-                COLORREF color = RGB(100, 116, 139);
+                COLORREF color = ui::theme::COLOR_JSON_PUNCTUATION;
                 bool bold = false;
                 if (text[i] == L'"') {
                     ++i;
@@ -63,20 +64,20 @@ static void styleRange(HWND editor, bool json, COLORREF foreground, int line) {
                     }
                     size_t next = text.find_first_not_of(L" \t\r\n", i);
                     bold = next != wstring::npos && text[next] == L':';
-                    color = bold ? RGB(29, 78, 160) : RGB(21, 128, 61);
+                    color = bold ? ui::theme::COLOR_JSON_KEY : ui::theme::COLOR_JSON_STRING;
                 } else if (text[i] == L'-' || (text[i] >= L'0' && text[i] <= L'9')) {
                     ++i;
                     while (i < text.size() &&
                            ((text[i] >= L'0' && text[i] <= L'9') || text[i] == L'.' || text[i] == L'e' ||
                             text[i] == L'E' || text[i] == L'+' || text[i] == L'-'))
                         ++i;
-                    color = RGB(180, 83, 9);
+                    color = ui::theme::COLOR_JSON_NUMBER;
                 } else if (text.compare(i, 4, L"true") == 0 || text.compare(i, 4, L"null") == 0) {
                     i += 4;
-                    color = RGB(126, 34, 206);
+                    color = ui::theme::COLOR_JSON_LITERAL;
                 } else if (text.compare(i, 5, L"false") == 0) {
                     i += 5;
-                    color = RGB(126, 34, 206);
+                    color = ui::theme::COLOR_JSON_LITERAL;
                 } else {
                     ++i;
                     continue;
