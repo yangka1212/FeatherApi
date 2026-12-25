@@ -9,6 +9,19 @@
 namespace codeEditor {
 using std::wstring;
 
+void initialize(HWND editor) {
+    SendMessageW(editor, EM_SETBKGNDCOLOR, 0, ui::theme::COLOR_EDITOR_FACE);
+    SendMessageW(editor, EM_SETTARGETDEVICE, 0, 1);
+    // Font fallback can make a single CJK line taller. Set the default on the
+    // empty editor so even unstyled and incrementally loaded text inherits it.
+    PARAFORMAT2 paragraph{};
+    paragraph.cbSize = sizeof(paragraph);
+    paragraph.dwMask = PFM_LINESPACING;
+    paragraph.bLineSpacingRule = tomLineSpaceExactly;
+    paragraph.dyLineSpacing = MulDiv(ui::theme::EDITOR_LINE_HEIGHT, 1440, 96); // DIPs to twips
+    SendMessageW(editor, EM_SETPARAFORMAT, SPF_SETDEFAULT, (LPARAM)&paragraph);
+}
+
 // Rich Edit character positions use a single CR for each paragraph. Read that
 // same representation for coloring, hit testing and search selection offsets.
 wstring richText(HWND editor) {
@@ -36,13 +49,6 @@ static void styleRange(HWND editor, bool json, COLORREF foreground, int line) {
     SendMessageW(editor, EM_SETCHARFORMAT, partial ? SCF_SELECTION : SCF_ALL, (LPARAM)&format);
     format.dwMask = CFM_COLOR | CFM_BOLD;
     format.dwEffects = 0;
-    PARAFORMAT2 paragraph{};
-    paragraph.cbSize = sizeof(paragraph);
-    paragraph.dwMask = PFM_LINESPACING;
-    paragraph.bLineSpacingRule = 5;
-    paragraph.dyLineSpacing = 24;
-    if (!partial) SendMessageW(editor, EM_SETSEL, 0, -1);
-    SendMessageW(editor, EM_SETPARAFORMAT, 0, (LPARAM)&paragraph);
     // Bound per-token native messages for large request and response bodies.
     if (json && GetWindowTextLengthW(editor) <= 512 * 1024) {
         wstring text = richText(editor);

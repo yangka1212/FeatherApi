@@ -129,6 +129,7 @@ constexpr int CONTENT_INSET=10;
 constexpr int CELL_PADDING=12;
 constexpr int EDITOR_PADDING_X=12;
 constexpr int EDITOR_PADDING_Y=9;
+constexpr int EDITOR_LINE_HEIGHT=20;
 constexpr int TREE_ROW_HEIGHT=30;
 constexpr int SECTION_TAB_HEIGHT=30;
 constexpr int MENU_ROW_HEIGHT=34;

@@ -6,6 +6,7 @@
 #include <string_view>
 
 namespace codeEditor {
+void initialize(HWND editor);
 std::wstring richText(HWND editor);
 bool loadPlainText(HWND editor, const wchar_t* value);
 // Insert at the end of a read-only response without moving the selection.

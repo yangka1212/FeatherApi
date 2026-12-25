@@ -469,13 +469,18 @@ void drawRequestSpinner(HDC dc,int x,int y,std::chrono::steady_clock::time_point
     constexpr POINT offsets[]={{0,-5},{4,-4},{5,0},{4,4},{0,5},{-4,4},{-5,0},{-4,-4}};
     // Leave a moving gap so rotation is visible even when shades look alike.
     SelectObject(dc,GetStockObject(NULL_PEN));
-    SelectObject(dc,GetStockObject(DC_BRUSH));
+    auto brush=(HBRUSH)GetStockObject(DC_BRUSH);
+    SelectObject(dc,brush);
     int fade=0;
     for(COLORREF color:SPINNER_TRAIL){
         int i=(frame+8-fade)%8;
         SetDCBrushColor(dc,color);
         int cx=x+px(offsets[i].x),cy=y+px(offsets[i].y),radius=px(fade==0?2:1);
-        Ellipse(dc,cx-radius,cy-radius,cx+radius+1,cy+radius+1);
+        // GDI can leave a 3x3 ellipse empty with NULL_PEN at 100% and 125% DPI.
+        if(radius==1){
+            RECT dot{cx-1,cy-1,cx+1,cy+1};
+            FillRect(dc,&dot,brush);
+        }else Ellipse(dc,cx-radius,cy-radius,cx+radius+1,cy+radius+1);
         ++fade;
     }
     RestoreDC(dc,saved);
@@ -3452,8 +3457,7 @@ HWND createResponseEditor(int id) {
     SetWindowSubclass(editor,responseBodyProc,7,0);
     attachFlatSurface(editor);
     if(gRichEditModule){
-        SendMessageW(editor,EM_SETBKGNDCOLOR,0,COLOR_EDITOR_FACE);
-        SendMessageW(editor,EM_SETTARGETDEVICE,0,1);
+        codeEditor::initialize(editor);
         SendMessageW(editor,EM_SETUNDOLIMIT,0,0);
     }
     return editor;
@@ -3502,7 +3506,7 @@ void createControls() {
     gFormat=child(L"BUTTON",L"格式化",BS_OWNERDRAW,IDC_FORMAT);gCompress=child(L"BUTTON",L"压缩",BS_OWNERDRAW,IDC_COMPRESS);
     for(HWND button:{gFormat,gCompress})SetWindowSubclass(button,requestToolbarButtonProc,13,0);
     gBody=child(gRichEditModule?MSFTEDIT_CLASS:L"EDIT",L"",ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_WANTRETURN|WS_VSCROLL|WS_HSCROLL,IDC_BODY);applyFont(gBody,gCodeFont);SendMessageW(gBody,EM_SETLIMITTEXT,2*1024*1024,0);SetWindowSubclass(gBody,bodyEditorProc,18,0);attachFlatSurface(gBody);
-    if(gRichEditModule){SendMessageW(gBody,EM_SETBKGNDCOLOR,0,COLOR_EDITOR_FACE);SendMessageW(gBody,EM_SETTARGETDEVICE,0,1);SendMessageW(gBody,EM_SETEVENTMASK,0,ENM_CHANGE);}
+    if(gRichEditModule){codeEditor::initialize(gBody);SendMessageW(gBody,EM_SETEVENTMASK,0,ENM_CHANGE);}
     gBodyNone=child(L"STATIC",L"当前请求不发送请求体。",SS_CENTER,IDC_BODY_NONE);
     gValidation=child(L"STATIC",L"",SS_LEFT,IDC_VALIDATION);gSummary=child(L"STATIC",L"",SS_OWNERDRAW|SS_NOTIFY,IDC_SUMMARY);
     gResponseTabs=child(WC_TABCONTROLW,L"",TCS_TABS|TCS_SINGLELINE|TCS_FIXEDWIDTH,IDC_RESPONSE_TABS);SendMessageW(gResponseTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(SECTION_TAB_HEIGHT)));for(auto label:{L"Body",L"Headers"}){TCITEMW item{};item.mask=TCIF_TEXT;item.pszText=(LPWSTR)label;TabCtrl_InsertItem(gResponseTabs,TabCtrl_GetItemCount(gResponseTabs),&item);}

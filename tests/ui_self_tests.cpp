@@ -635,6 +635,20 @@ static bool hasAutomaticBackground(const CHARFORMAT2W& format) {
 static void responseSelection(DWORD& start,DWORD& end) {
     SendMessageW(gResponseBody,EM_GETSEL,(WPARAM)&start,(LPARAM)&end);
 }
+static bool uniformLineSpacing(HWND editor,int lines) {
+    LONG previous=0,spacing=0;
+    for(int line=0;line<lines;++line){
+        const auto index=SendMessageW(editor,EM_LINEINDEX,line,0);
+        if(index<0)return false;
+        POINTL point{};
+        SendMessageW(editor,EM_POSFROMCHAR,(WPARAM)&point,index);
+        const LONG delta=point.y-previous;
+        if(line==1)spacing=delta;
+        if(line>1 && std::abs(delta-spacing)>1)return false;
+        previous=point.y;
+    }
+    return spacing>0;
+}
 static bool responseMatchIsVisible(size_t position,size_t length) {
     RECT viewport{};SendMessageW(gResponseBody,EM_GETRECT,0,(LPARAM)&viewport);
     POINTL first{},last{};
@@ -892,13 +906,14 @@ static void runProgressiveResponseTests(const std::shared_ptr<TabState>& tab,Api
 static void runResponseFindTests(const std::shared_ptr<TabState>& tab,ApiRequest* request,ApiRequestCase* requestCase,ApiRequest* otherRequest) {
     runProgressiveResponseTests(tab,otherRequest);
     tab->rawView=false;
-    std::string dense="[\r\n";
+    std::string dense="[\r\n  {\"id\": 123, \"name\": \"中文\"},\r\n";
     for(int i=0;i<5000;++i)dense+="  {\"id\": 123, \"active\": true},\r\n";
     dense+="  \"tail-only\"\r\n]";
     tab->responseBody=ResponseBody(dense);
     const auto begin=GetTickCount64();
     showResponsePage();
     const auto loaded=GetTickCount64();
+    check(uniformLineSpacing(gResponseBody,4),"large unstyled responses keep Chinese and ASCII lines equally spaced");
     int writes=0;
     SetWindowSubclass(gResponseBody,observeEditorWrites,72,(DWORD_PTR)&writes);
     gResponsePage=1;showResponsePage();gResponsePage=0;showResponsePage();
@@ -1260,17 +1275,21 @@ static void testRequestSpinner() {
     auto old=SelectObject(dc,bitmap);
     RECT area{0,0,48,48};
     const auto start=std::chrono::steady_clock::now();
-    for(UINT dpi:{96u,120u,144u,192u}){
+    for(UINT dpi:{96u,120u,144u,168u,192u}){
         gDpi=dpi;
-        auto render=[&](int ms){
-            FillRect(dc,&area,gWhiteBrush);
-            drawRequestSpinner(dc,24,24,start,start+std::chrono::milliseconds(ms));
-        };
-        render(0);
-        bool visible=GetPixel(dc,24,24-px(5))==COLOR_ACCENT && GetPixel(dc,24+px(5),24)==RGB(255,255,255);
-        render(200);
-        check(visible && GetPixel(dc,24+px(5),24)==COLOR_ACCENT && GetPixel(dc,24,24+px(5))==RGB(255,255,255),
-              "request spinner rotates its blue head and open gap at scaled DPI");
+        bool visible=true;
+        for(COLORREF face:{COLOR_TAB_ACTIVE,COLOR_WHITE}){
+            auto expected=[&](size_t age){return age<std::size(SPINNER_TRAIL)?SPINNER_TRAIL[age]:face;};
+            for(int frame=0;frame<=8;++frame){
+                ui::drawing::solidRect(dc,area,face);
+                drawRequestSpinner(dc,24,24,start,start+std::chrono::milliseconds(100*frame));
+                // Track the head, each fading dot and the gap as they pass the top and left.
+                visible &= GetPixel(dc,24,24-px(5))==expected(frame%8);
+                visible &= GetPixel(dc,24-px(5),24)==expected((frame+2)%8);
+            }
+        }
+        if(!visible)std::cout<<"Missing spinner pixels at "<<dpi<<" DPI\n";
+        check(visible,"request spinner shows the rotating head, four trailing dots and gap on tabs and summaries");
     }
     gDpi=originalDpi;
     SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);ReleaseDC(gWindow,screen);
@@ -1304,6 +1323,7 @@ static void runBodyEditorTests(ApiRequest* request,ApiRequest* second) {
     loadEditor();const auto initialText=textOf(gBody);const auto initialContent=RequestContent::from(*second);
     wchar_t bodyClass[64]{},responseClass[64]{};GetClassNameW(gBody,bodyClass,64);GetClassNameW(gResponseBody,responseClass,64);
     check(gRichEditModule&&wstring(bodyClass)==responseClass,"request and response bodies use the same native code editor");
+    check(uniformLineSpacing(gBody,6),"request JSON keeps Chinese and ASCII lines equally spaced");
     auto formatAt=[&](const wstring& needle){
         const auto text=codeEditorText(gBody);const auto start=text.find(needle);
         SendMessageW(gBody,EM_SETSEL,start,start+needle.size());CHARFORMAT2W format{};format.cbSize=sizeof(format);
@@ -1339,7 +1359,7 @@ static void runBodyEditorTests(ApiRequest* request,ApiRequest* second) {
     SetWindowSubclass(gBody,countStyleWrites,93,(DWORD_PTR)&lineWrites);
     updateBodyAppearance();
     RemoveWindowSubclass(gBody,countStyleWrites,93);
-    check(lineWrites==4 && formatAt(L"true").crTextColor==RGB(126,34,206) &&
+    check(lineWrites==3 && formatAt(L"true").crTextColor==RGB(126,34,206) &&
           formatAt(L"3").crTextColor==RGB(180,83,9),"editing one JSON line only repaints its key and value");
     wstring denseBody=L"[";
     for(int i=0;i<5000;++i)denseBody+=L"{\"key\":true},\r\n";
@@ -1787,6 +1807,7 @@ static void runControllerTests() {
     auto tab=selectedTab();
     check(gRichEditModule!=nullptr,"response Rich Edit is available");
     tab->responseBody=testJsonResponse(R"({"first":1,"user_name":"hello-order-001 中文 \"引号\"","ok":true,"empty":null})");showResponsePage();
+    check(uniformLineSpacing(gResponseBody,6),"formatted response JSON keeps Chinese and ASCII lines equally spaced");
     auto rendered=responseText();auto key=rendered.find(L"user_name");
     SendMessageW(gResponseBody,EM_SETSEL,(WPARAM)key,(LPARAM)(key+9));
     CHARFORMAT2W keyFormat{};keyFormat.cbSize=sizeof(keyFormat);SendMessageW(gResponseBody,EM_GETCHARFORMAT,SCF_SELECTION,(LPARAM)&keyFormat);
