@@ -338,6 +338,16 @@ static void runEntryTableTests(ApiRequest* request) {
     gFocusedEntryColumn=1;ListView_SetItemState(gKvList,-1,0,LVIS_SELECTED|LVIS_FOCUSED);updateDirtyStatus();
     check(RequestContent::from(*request)==originalContent,"parameter table checks restore the original request fixture");
 }
+struct QueryListUpdates {
+    int reads=0, writes=0, resets=0;
+};
+static LRESULT CALLBACK observeQueryList(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
+    auto& updates=*reinterpret_cast<QueryListUpdates*>(data);
+    if (msg==LVM_GETITEMTEXTW) ++updates.reads;
+    if (msg==LVM_SETITEMTEXTW) ++updates.writes;
+    if (msg==LVM_DELETEALLITEMS || msg==LVM_INSERTITEMW) ++updates.resets;
+    return DefSubclassProc(h,msg,w,l);
+}
 static void runUrlParamSyncTests(ApiRequest* request,ApiRequest* second) {
     const RequestContent original=RequestContent::from(*request);
     const int previousSaveCalls=saveCalls;
@@ -386,16 +396,32 @@ static void runUrlParamSyncTests(ApiRequest* request,ApiRequest* second) {
           "editing a parameter updates the displayed and sent URL with encoding");
     request->query[0].description="keep enabled note";
     request->query[1].description="keep disabled note";loadEditor();
+    QueryListUpdates updates;
+    ListView_SetItemState(gKvList,1,LVIS_SELECTED,LVIS_SELECTED);
+    SetWindowSubclass(gKvList,observeQueryList,77,(DWORD_PTR)&updates);
     wstring editedVisible=textOf(gUrl);
     size_t changedAt=editedVisible.find(L"tag=changed%20value");
     check(changedAt!=wstring::npos,"URL fixture contains the enabled parameter to edit");
     if(changedAt!=wstring::npos)editedVisible.replace(changedAt,wcslen(L"tag=changed%20value"),L"tag=updated");
     setText(gUrl,editedVisible);
+    check(!updates.reads && !updates.resets && updates.writes==1 &&
+          ListView_GetNextItem(gKvList,-1,LVNI_SELECTED)==1,
+          "a URL value edit updates just one cell and leaves selection on the disabled duplicate");
+    updates={};
+    setText(gUrl,editedVisible+L"-other");
+    setText(gUrl,editedVisible);
+    RemoveWindowSubclass(gKvList,observeQueryList,77);
+    check(!updates.reads && !updates.resets && !updates.writes && sameEntries(readEntryList(gKvList),request->query),
+          "fragment-only URL edits neither read nor repopulate the parameter list");
     check(request->query.size()==6&&request->query[0].value=="updated"&&
           request->query[0].description=="keep enabled note"&&!request->query[1].enabled&&
           request->query[1].description=="keep disabled note"&&
           ListView_GetItemCount(gKvList)==7,
           "editing a visible URL parameter keeps disabled Params rows and row descriptions");
+    setText(gUrl,L"https://example.invalid/items?empty=&tag=updated&flag&word=a&space=b");
+    check(request->query.size()==6 && request->query[2].description=="keep enabled note" &&
+          !request->query[1].enabled && sameEntries(readEntryList(gKvList),request->query),
+          "reordering URL keys moves their descriptions without moving disabled rows");
     setText(gUrl,L"https://example.invalid/items?tag=updated&");
     check(request->query.size()==6&&!request->query[1].enabled&&
           buildRequestUrl(snapshotCurrent())=="https://example.invalid/items?tag=updated&",
@@ -544,7 +570,19 @@ static void runRequestToolbarTests(ApiRequest* request) {
     check(textOf(gUrlHost)==L"https://a.test"&&textOf(gEnvironment)==L"A"&&
           textOf(gUrl).find(L"/接口?")==0&&snapshotCurrent().url=="https://a.test/接口",
           "address host selector updates both controls and the outgoing request");
+    setText(gUrl,L"http://original.test:9090/a?old=1");
+    SendMessageW(gUrl,EM_SETSEL,0,-1);
+    SendMessageW(gUrl,WM_KEYDOWN,VK_DELETE,1);
+    check(textOf(gUrl).empty() && request->url=="http://original.test:9090" && request->query.empty(),
+          "deleting an environment path removes its query but keeps the original origin");
+    SendMessageW(gUrl,EM_REPLACESEL,TRUE,(LPARAM)L"/b?x=2");
+    check(buildRequestUrl(snapshotCurrent())=="https://a.test/b?x=2",
+          "the replacement path uses the selected environment for sending");
     gData.activeEnvironment.clear();gData.environmentHosts.clear();refreshEnvironmentButton();
+    check(textOf(gUrl)==L"http://original.test:9090/b?x=2" &&
+          buildRequestUrl(snapshotCurrent())=="http://original.test:9090/b?x=2",
+          "returning to the original host after clearing and retyping restores its scheme and port");
+    setText(gUrl,address);
     const DWORD selectedStart=10,selectedEnd=24;
     for(UINT dpi:{96u,144u,192u}){
         auto beforeResize=textOf(gUrl);SendMessageW(gUrl,EM_SETSEL,selectedStart,selectedEnd);
@@ -789,6 +827,58 @@ static LRESULT CALLBACK countStyleWrites(HWND h,UINT message,WPARAM w,LPARAM l,U
     if(message==EM_SETCHARFORMAT || message==EM_SETPARAFORMAT)++*reinterpret_cast<int*>(data);
     return DefSubclassProc(h,message,w,l);
 }
+static void runResponseDisplayTests(const std::shared_ptr<TabState>& tab) {
+    tab->rawView=false;
+    tab->responseBody=ResponseBody(string("A\0B",3));
+    showResponsePage();
+    gResponseSearch.search(gResponseBody,true,L"B");
+    check(responseText()==L"A\u2400B" && gResponseSearch.matches().size()==1 &&
+          gResponseSearch.matches().front()==2 && tab->responseBody.raw()==string("A\0B",3),
+          "NUL is visible and searchable text after it retains its offset and original bytes");
+
+    // Same retained prefix, with and without another byte on the wire. The
+    // HTTP tests cover the actual 5 MiB limit. Here we exercise the view cache.
+    string raw(2*RESPONSE_CHUNK,'x');
+    raw.push_back('\0');
+    raw+="tail";
+    const wstring visible=wstring(2*RESPONSE_CHUNK,L'x')+L"\u2400tail";
+    const wstring formatted=visible+L"\r\r[响应超过 5 MB，内容已截断]";
+    auto receive=[&](bool truncated) {
+        auto done=new HttpCompletion();
+        done->tab=tab;
+        done->result.transportSuccess=true;
+        done->result.statusCode=200;
+        done->result.rawBody=raw;
+        done->result.truncated=truncated;
+        SendMessageW(gWindow,WM_HTTP_DONE,(WPARAM)done,0);
+    };
+    receive(true);
+    check(!gResponseView.pendingText.empty() && responseText()==formatted &&
+          tab->responseBody.residentBytes()==raw.size() && tab->responseBody.raw()==raw,
+          "a compact response renders the notice after a late NUL without retaining a second body");
+    tab->rawView=true;showResponsePage();
+    check(responseText()==visible,"raw mode omits the truncation notice even with a cached plain view");
+    tab->rawView=false;showResponsePage();
+    check(responseText()==formatted,"switching back restores exactly one notice");
+    gResponseSearch.search(gResponseBody,true,L"已截断");
+    check(gResponseSearch.matches().size()==1,"the injected notice is searchable in formatted mode");
+    gResponsePage=1;showResponsePage();
+    receive(false);
+    gResponsePage=0;showResponsePage();
+    gResponseSearch.search(gResponseBody,true,L"已截断");
+    check(responseText()==visible && gResponseSearch.matches().empty(),
+          "an equal complete prefix received on Headers removes the old notice and search hit");
+    receive(true);
+    check(responseText()==formatted,"an identical prefix can become truncated on the next send");
+    finish(tab,false,true);
+    tab->responseBody=ResponseBody::deferred([&](string& bytes,string&) {bytes=raw;return true;});
+    showResponsePage();
+    check(responseText()==formatted,"a saved compact body keeps its notice after cancellation and reload");
+    tab->responseBody=ResponseBody(raw,raw+ResponseTruncationNotice);
+    showResponsePage();
+    check(responseText()==formatted,"an older saved formatted body never gets a second notice");
+    finish(tab,true);
+}
 static void runProgressiveResponseTests(const std::shared_ptr<TabState>& tab,ApiRequest* otherRequest) {
     // Deliberately place a CRLF and a surrogate pair across consecutive batches.
     wstring pretty=L"[\r\n";
@@ -904,6 +994,7 @@ static void runProgressiveResponseTests(const std::shared_ptr<TabState>& tab,Api
           "a response replaced on Headers cannot resume its old body or cached mode");
 }
 static void runResponseFindTests(const std::shared_ptr<TabState>& tab,ApiRequest* request,ApiRequestCase* requestCase,ApiRequest* otherRequest) {
+    runResponseDisplayTests(tab);
     runProgressiveResponseTests(tab,otherRequest);
     tab->rawView=false;
     std::string dense="[\r\n  {\"id\": 123, \"name\": \"中文\"},\r\n";

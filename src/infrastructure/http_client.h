@@ -5,8 +5,10 @@
 #include <winhttp.h>
 #include <atomic>
 
-// Compact omits an identical prettyBody. RawOnly skips formatting entirely.
+// Compact omits an identical prettyBody and leaves the truncation notice to the UI.
+// Full includes the notice in prettyBody. RawOnly skips formatting entirely.
 enum class ResponseMode { Full, Compact, RawOnly };
+inline constexpr char ResponseTruncationNotice[] = "\r\n\r\n[响应超过 5 MB，内容已截断]";
 
 struct HttpTimeouts {
     int resolveMs = 10000;

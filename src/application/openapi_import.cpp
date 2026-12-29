@@ -62,17 +62,48 @@ string parameterDescription(const Json& root,const Json& parameter) {
     string description=getText(parameter,"description");if(!description.empty())return description;
     if(const Json* schema=resolveRef(root,parameter.get("schema")))return getText(*schema,"description");return {};
 }
-void appendSchemaFields(const Json& root,const Json* unresolved,std::vector<KeyValueEntry>& fields) {
-    const Json* schema=resolveRef(root,unresolved);if(!schema)return;const auto* properties=schema->get("properties");if(!properties||!properties->object())return;
-    for(const auto& property:*properties->object()){const Json* resolved=resolveRef(root,&property.second);if(!resolved)continue;string type=getText(*resolved,"type"),format=getText(*resolved,"format");string mapped=(equalsIgnoreCase(type,"file")||(equalsIgnoreCase(type,"string")&&equalsIgnoreCase(format,"binary")))?"file":(equalsIgnoreCase(type,"integer")||equalsIgnoreCase(type,"number"))?"number":"string";string value;if(auto example=resolved->get("example"))value=scalarText(example);else if(auto defaultValue=resolved->get("default"))value=scalarText(defaultValue);fields.push_back({true,property.first,value,mapped,getText(*resolved,"description")});}
+
+const Json* mediaExample(const Json& root,const Json& media) {
+    if(auto example=media.get("example"))return resolveRef(root,example);
+    const auto* examples=media.get("examples");
+    if(!examples||!examples->object()||examples->object()->empty())return nullptr;
+    return resolveRef(root,&examples->object()->front().second)->get("value");
+}
+
+void appendFormFields(const Json& root,const Json& media,bool multipart,std::vector<KeyValueEntry>& fields) {
+    const auto* schema=resolveRef(root,media.get("schema"));
+    const auto* properties=schema?schema->get("properties"):nullptr;
+    if(properties&&properties->object()){
+        for(const auto& [key,property]:*properties->object()){
+            const auto* field=resolveRef(root,&property);
+            const auto type=getText(*field,"type");
+            const bool file=equalsIgnoreCase(type,"file")||
+                (equalsIgnoreCase(type,"string")&&equalsIgnoreCase(getText(*field,"format"),"binary"));
+            const bool number=equalsIgnoreCase(type,"integer")||equalsIgnoreCase(type,"number");
+            const auto* value=field->get("example");
+            if(!value)value=field->get("default");
+            fields.push_back({true,key,scalarText(value),multipart&&file?"file":number?"number":"string",
+                              getText(*field,"description")});
+        }
+    }
+    if(multipart)return;
+
+    // Object examples override values without discarding schema order or descriptions.
+    const auto* example=mediaExample(root,media);
+    if(!example&&schema)example=schema->get("example");
+    if(!example||!example->object())return;
+    std::unordered_map<string,size_t> positions;
+    for(size_t i=0;i<fields.size();++i)positions.emplace(fields[i].key,i);
+    for(const auto& [key,value]:*example->object()){
+        const auto found=positions.find(key);
+        if(found!=positions.end())fields[found->second].value=scalarText(&value);
+        else fields.push_back({true,key,scalarText(&value),"string",{}});
+    }
 }
 
 bool bodySample(const Json& root,const Json* media,string& output) {
     media=resolveRef(root,media);if(!media)return false;
-    if(auto example=media->get("example")){output=jsonText(*resolveRef(root,example));return true;}
-    if(auto examples=media->get("examples");examples&&examples->object()&&!examples->object()->empty()){
-        const Json& first=examples->object()->begin()->second;if(auto value=first.get("value")){output=jsonText(*value);return true;}
-    }
+    if(auto example=mediaExample(root,*media)){output=jsonText(*example);return true;}
     if(auto schema=media->get("schema")){output=jsonText(sampleFromSchema(root,schema));return true;}return false;
 }
 
@@ -118,15 +149,20 @@ void readRequestBody(const Json& root,const Json& operation,RequestContent& requ
     const auto* body=resolveRef(root,operation.get("requestBody"));
     const auto* content=body?body->get("content"):nullptr;
     if(!content||!content->object()||content->object()->empty())return;
-    const Json* formMedia=nullptr;
+    const Json* multipartMedia=nullptr;
     const Json* jsonMedia=nullptr;
+    const Json* encodedMedia=nullptr;
     for(const auto& candidate:*content->object()){
-        if(containsIgnoreCase(candidate.first,"multipart/form-data"))formMedia=&candidate.second;
-        else if(!jsonMedia&&containsIgnoreCase(candidate.first,"application/json"))jsonMedia=&candidate.second;
+        const auto type=trimText(candidate.first.substr(0,candidate.first.find(';')));
+        if(containsIgnoreCase(type,"multipart/form-data"))multipartMedia=&candidate.second;
+        else if(!jsonMedia&&containsIgnoreCase(type,"application/json"))jsonMedia=&candidate.second;
+        else if(!encodedMedia&&equalsIgnoreCase(type,"application/x-www-form-urlencoded"))encodedMedia=&candidate.second;
     }
-    if(formMedia){
-        request.bodyType="Multipart Form Data";
-        if(const auto* media=resolveRef(root,formMedia))appendSchemaFields(root,media->get("schema"),request.formFields);
+    if(multipartMedia||(!jsonMedia&&encodedMedia)){
+        const bool multipart=multipartMedia!=nullptr;
+        request.bodyType=multipart?"Multipart Form Data":"Form URL Encoded";
+        const auto* media=resolveRef(root,multipart?multipartMedia:encodedMedia);
+        appendFormFields(root,*media,multipart,request.formFields);
     }else{
         const auto* media=jsonMedia?jsonMedia:&content->object()->front().second;
         string sample;

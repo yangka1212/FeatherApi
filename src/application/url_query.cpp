@@ -77,6 +77,22 @@ void normalizeWorkspaceUrlQueries(AppData& data) {
     for (auto& folder : data.folders) normalizeFolder(*folder);
 }
 
+// Validate the whole key sequence before changing any value. The fallback
+// below uses the original values to disambiguate reordered duplicate keys.
+static bool updateValuesOnly(std::vector<KeyValueEntry>& rows, std::vector<KeyValueEntry>& parsed) {
+    size_t next = 0;
+    for (const auto& row : rows) {
+        if (!row.enabled) continue;
+        if (next == parsed.size() || row.key != parsed[next].key) return false;
+        ++next;
+    }
+    if (next != parsed.size()) return false;
+    next = 0;
+    for (auto& row : rows)
+        if (row.enabled) row.value = std::move(parsed[next++].value);
+    return true;
+}
+
 void updateRequestUrl(ApiRequest& request, string address) {
     ParsedUrlQuery parsed = parseUrlQuery(address);
     if (!parsed.hasQuery) {
@@ -88,6 +104,8 @@ void updateRequestUrl(ApiRequest& request, string address) {
         // Keep the last complete table while the user is still typing a query.
         // The raw draft is displayed and sent without appending those rows.
         request.url = std::move(address);
+    } else if (updateValuesOnly(request.query, parsed.entries)) {
+        request.url = std::move(parsed.address);
     } else {
         // Disabled rows are absent from the URL, so retain them and carry
         // metadata across edits to visible rows with the same key.

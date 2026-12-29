@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -91,8 +92,18 @@ struct Loopback {
         return client;
     }
 
+    static bool sendAll(SOCKET client, std::string_view data) {
+        while (!data.empty()) {
+            const int sent = send(client, data.data(), static_cast<int>(data.size()), 0);
+            if (sent <= 0) return false;
+            data.remove_prefix(static_cast<size_t>(sent));
+        }
+        return true;
+    }
+
     HttpResult run(RequestSnapshot request, ResponseMode mode = ResponseMode::Full,
-                   const string& type = "text/plain", Action action = Action::Reply) {
+                   const string& type = "text/plain", Action action = Action::Reply,
+                   std::string_view body = R"({"ok":1})") {
         received = {};
         replay = {};
         cancel = false;
@@ -116,15 +127,16 @@ struct Loopback {
                         const string status = action == Action::Redirect307 ? "307 Temporary Redirect" : "308 Permanent Redirect";
                         const string redirect = "HTTP/1.1 " + status + "\r\nLocation: " + url +
                             "/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        send(client, redirect.data(), static_cast<int>(redirect.size()), 0);
+                        sendAll(client, redirect);
                         closesocket(client);
                         client = acceptClient();
                         if (client == INVALID_SOCKET) return;
                         replay.readFrom(client, false);
                     }
-                    const string reply = "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: demo=one; Path=/\r\n"
-                                         "Content-Type: " + type + "\r\nContent-Length: 8\r\n\r\n{\"ok\":1}";
-                    send(client, reply.data(), static_cast<int>(reply.size()), 0);
+                    const string headers = "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: demo=one; Path=/\r\n"
+                                           "Content-Type: " + type + "\r\nContent-Length: " +
+                                           std::to_string(body.size()) + "\r\n\r\n";
+                    if (sendAll(client, headers)) sendAll(client, body);
                 }
             }
             closesocket(client);
@@ -225,6 +237,35 @@ void checkResponses(Loopback& server) {
     check(!timedOut.cancelled && !timedOut.transportSuccess && timedOut.errorCode == ERROR_WINHTTP_TIMEOUT &&
           !server.active, "receive timeout is reported separately from cancellation");
 }
+
+void checkResponseLimit(Loopback& server) {
+    RequestSnapshot request;
+    request.method = "GET";
+    request.bodyType = "None";
+    constexpr size_t limit = 5 * 1024 * 1024;
+    string body(limit, 'x');
+    body.front() = 'a';
+    body.back() = 'z';
+    {
+        const auto exact = server.run(request, ResponseMode::Compact, "text/plain", Action::Reply, body);
+        check(exact.transportSuccess && !exact.truncated && exact.rawBody == body && exact.prettyBody.empty(),
+              "compact response at 5 MiB retains one complete body without a truncation notice");
+    }
+    body += '!';
+    const auto prefix = std::string_view(body).substr(0, limit);
+    for (auto mode : {ResponseMode::Compact, ResponseMode::RawOnly, ResponseMode::Full}) {
+        const auto result = server.run(request, mode, "text/plain", Action::Reply, body);
+        const bool retained = result.transportSuccess && result.truncated && result.rawBody == prefix;
+        if (mode == ResponseMode::Full) {
+            check(retained && result.prettyBody == result.rawBody + ResponseTruncationNotice,
+                  "full response keeps the first 5 MiB and appends the notice only to formatted text");
+        } else {
+            check(retained && result.prettyBody.empty(),
+                  mode == ResponseMode::Compact ? "compact response flags truncation without duplicating the body" :
+                                                  "raw-only response flags truncation without adding a notice");
+        }
+    }
+}
 }
 
 int main() {
@@ -244,6 +285,7 @@ int main() {
         if (!server.url.empty()) {
             checkUploads(server);
             checkResponses(server);
+            checkResponseLimit(server);
         }
     }
     WSACleanup();

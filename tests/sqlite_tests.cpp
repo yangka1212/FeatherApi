@@ -268,6 +268,22 @@ void caseColumnUpdates() {
     otherWindow.at(0).cases[0]->name = "stale";
     check(otherWindow.save(both) == WorkspaceSave::Conflict && Client(json).baseline == editor.baseline,
           "large case writes still check versions before committing");
+
+    // Check the stored BLOB before ResponseBody can collapse identical raw and pretty text.
+    guard.exec("CREATE TRIGGER raw_only BEFORE UPDATE ON cases WHEN new.id='test' AND length(new.pretty) != 0 "
+               "BEGIN SELECT RAISE(ABORT,'unexpected formatted copy'); END;");
+    const string raw("raw\0body", 8);
+    first.responseBody = ResponseBody(raw);
+    first.responseSummary = "200 OK    42 ms · 响应已截断";
+    saveAndReopen("a truncated response stores the notice in its summary and keeps only the raw bytes");
+    Client reopened(json);
+    auto& item = *reopened.at(0).cases[0];
+    auto reader = item.responseBody;
+    item.responseSummary = "200 OK    42 ms";
+    item.responseBody = ResponseBody(raw);
+    check(reopened.save(both) == WorkspaceSave::Saved && reader.pending() && reader.load() &&
+          reader.raw() == raw && !reader.hasFormatting() && Client(json).baseline == reopened.baseline,
+          "clearing truncation on identical bytes preserves the lazy reader and survives reopening");
 }
 
 void lazyResponses() {

@@ -97,12 +97,14 @@ void formatResponseBody(HttpResult& result, ResponseMode mode) {
         auto formatted = formatJsonResponse(result.rawBody);
         if (mode == ResponseMode::Full || formatted != result.rawBody) result.prettyBody = std::move(formatted);
     }
-    constexpr std::string_view truncation = "\r\n\r\n[响应超过 5 MB，内容已截断]";
-    if (result.prettyBody.empty() && (mode == ResponseMode::Full || result.truncated)) {
-        if (result.truncated) result.prettyBody.reserve(result.rawBody.size() + truncation.size());
-        result.prettyBody = result.rawBody;
+    if (mode == ResponseMode::Full) {
+        constexpr std::string_view notice = ResponseTruncationNotice;
+        if (result.prettyBody.empty()) {
+            if (result.truncated) result.prettyBody.reserve(result.rawBody.size() + notice.size());
+            result.prettyBody = result.rawBody;
+        }
+        if (result.truncated) result.prettyBody += notice;
     }
-    if (result.truncated) result.prettyBody += truncation;
     releaseExcessCapacity(result.prettyBody);
 }
 

@@ -29,6 +29,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -74,6 +75,7 @@ constexpr size_t STYLE_LIMIT=32*1024;
 constexpr size_t FIND_DELAY_THRESHOLD=256*1024;
 constexpr size_t RESPONSE_CHUNK=128*1024; // UTF-16 code units per idle pass
 constexpr size_t RESPONSE_EDIT_LIMIT=2*JsonExpandedByteLimit; // includes CRLF expansion
+constexpr std::wstring_view TRUNCATED_SUMMARY=L" · 响应已截断";
 wstring gRenderedSearch;
 bool gSearchComposing=false;
 enum class JsonCheck { None, Send, Format, Compress };
@@ -175,9 +177,18 @@ struct ResponseView {
     std::optional<bool> validJson;
     wstring pendingText;
     size_t rendered=0;
-    bool raw=false,plain=false;
+    bool raw=false,plain=false,noticeShown=false;
+    static bool needsNotice(const TabState& tab,const ResponseBody& loaded) {
+        // The saved summary survives a retry, cancellation or a failed send.
+        // Older cases already include the notice in their formatted column.
+        const std::wstring_view summary=tab.responseSummary;
+        return !tab.rawView && summary.size()>=TRUNCATED_SUMMARY.size() &&
+               summary.substr(summary.size()-TRUNCATED_SUMMARY.size())==TRUNCATED_SUMMARY &&
+               !loaded.hasFormatting();
+    }
     bool matches(const std::shared_ptr<TabState>& tab) const {
         return owner.lock()==tab && source.sameSnapshot(tab->responseBody) &&
+               noticeShown==needsNotice(*tab,body) &&
                (raw==tab->rawView || (plain && !body.hasFormatting()));
     }
     size_t bytes() const { return (raw ? body.raw() : body.formatted()).size(); }
@@ -1721,17 +1732,43 @@ void showEffectiveRequestUrl(const ApiRequest& request) {
     wstring effective=toWide(address);if(textOf(gUrl)==effective)return;
     bool wasLoading=gLoadingEditor;gLoadingEditor=true;setText(gUrl,effective);gLoadingEditor=wasLoading;
 }
+void syncQueryList(const std::vector<KeyValueEntry>& previous,const std::vector<KeyValueEntry>& current) {
+    const int count=ListView_GetItemCount(gKvList);
+    // The final editable placeholder has no corresponding model row.
+    if (!gCellEditor && previous.size()==current.size() && count==(int)previous.size()+1) {
+        const bool loading=gLoadingEntryList;
+        gLoadingEntryList=true;
+        for (size_t i=0; i<previous.size(); ++i) {
+            const auto& before=previous[i];
+            const auto& after=current[i];
+            if (before.enabled!=after.enabled) ListView_SetCheckState(gKvList,(int)i,after.enabled);
+            auto update=[&](int column,const string& oldText,const string& newText) {
+                if (oldText==newText) return;
+                auto value=toWide(newText);
+                ListView_SetItemText(gKvList,(int)i,column,value.data());
+            };
+            update(1,before.key,after.key);
+            update(2,before.value,after.value);
+            update(3,before.type,after.type);
+            update(4,before.description,after.description);
+        }
+        gLoadingEntryList=loading;
+        return;
+    }
+    fillEntryList(gKvList,current);
+    if ((count<=1)!=(ListView_GetItemCount(gKvList)<=1) && !gData.requestPanelHeightManual) {
+        RECT client{};GetClientRect(gWindow,&client);layout(client.right,client.bottom);
+    }
+}
 void acceptEditedUrl(const wstring& visible,ApiRequest& request) {
+    // Cell edits are committed to the model before URL editing begins. Comparing
+    // model rows avoids four synchronous ListView reads per row per keystroke.
+    std::vector<KeyValueEntry> previous;
+    if (gEditorPage==0) previous=request.query;
     updateRequestUrl(request, toUtf8(visible));
     if (!gRenderedSearch.empty() && selectedTab() && !selectedTab()->requestCase)
         gSidebar.markEdited(&request);
-    if(gEditorPage==0&&!sameEntries(readEntryList(gKvList),request.query)){
-        bool wasEmpty=ListView_GetItemCount(gKvList)<=1;
-        fillEntryList(gKvList,request.query);
-        if(wasEmpty!=(ListView_GetItemCount(gKvList)<=1)&&!gData.requestPanelHeightManual){
-            RECT client{};GetClientRect(gWindow,&client);layout(client.right,client.bottom);
-        }
-    }
+    if (gEditorPage==0) syncQueryList(previous,request.query);
 }
 
 // The active tab owns the editor until saveEditor flushes it. Coalesce typing
@@ -2109,13 +2146,15 @@ void appendResponseChunk(bool finish=false) {
     view.rendered=0;
 }
 void displayResponse(wstring value,bool pretty,bool progressive=false) {
+    // Win32 text controls stop at NUL. Keep its position visible without
+    // changing the original bytes used by the response and saved cases.
+    const auto nul=value.find(L'\0');
+    if(nul!=wstring::npos)std::replace(value.begin()+nul,value.end(),L'\0',L'\u2400');
     gResponseView.plain=!gRichEditModule || value.size()>STYLE_LIMIT;
     SendMessageW(gResponseBody,WM_SETREDRAW,FALSE,0);
-    // Embedded NUL and CRCRLF have special native replacement semantics.
-    // Keep a single WM_SETTEXT for those and for oversized imported cases.
+    // CRCRLF has special native replacement semantics.
     if(gRichEditModule && progressive && value.size()>2*RESPONSE_CHUNK &&
-       value.size()<=RESPONSE_EDIT_LIMIT &&
-       value.find(L'\0')==wstring::npos && value.find(L"\r\r\n")==wstring::npos){
+       value.size()<=RESPONSE_EDIT_LIMIT && value.find(L"\r\r\n")==wstring::npos){
         const auto end=responseChunkEnd(value,0);
         const wchar_t next=value[end];
         value[end]=L'\0';
@@ -2142,7 +2181,7 @@ void updateResponseSummary() {
         if(tab->sending)details=summary;
         else if(end!=wstring::npos){
             details=summary.substr(0,end+3);
-            if(summary.find(L"响应已截断",end)!=wstring::npos)details+=L" · 响应已截断";
+            if(summary.find(TRUNCATED_SUMMARY,end)!=wstring::npos)details+=TRUNCATED_SUMMARY;
         }
         if(tab->oldResponse)details+=L" · 正在显示上次响应";
     }
@@ -2199,7 +2238,10 @@ void showResponsePage() {
                 const bool fromStart=!tab->selectionStart && !tab->selectionEnd &&
                     !tab->responseScroll.x && !tab->responseScroll.y &&
                     (!gResponseFindVisible || gResponseFindQuery.empty());
-                displayResponse(toWide(tab->rawView ? body.raw() : body.formatted()), !tab->rawView,fromStart);
+                gResponseView.noticeShown=ResponseView::needsNotice(*tab,body);
+                const auto& text=tab->rawView ? body.raw() : body.formatted();
+                const auto notice=gResponseView.noticeShown ? toWide(ResponseTruncationNotice) : wstring{};
+                displayResponse(toWide(text,notice), !tab->rawView,fromStart);
                 gResponseView.owner=tab;
                 gResponseView.source=tab->responseBody;
                 gResponseView.body=std::move(body);
@@ -2913,7 +2955,7 @@ LRESULT CALLBACK responseBodyProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR
         auto tab=selectedTab();CHARRANGE range{};
         if(tab&&!tab->rawView&&(size_t)hit<value.size()&&jsonValueSelection(value,(size_t)hit,range)){
             if(!gResponseView.validJson)
-                gResponseView.validJson=gResponseView.body.hasFormatting()||isValidJson(gResponseView.body.raw());
+                gResponseView.validJson=gResponseView.noticeShown||gResponseView.body.hasFormatting()||isValidJson(gResponseView.body.raw());
             if(*gResponseView.validJson){
                 SetFocus(h);SendMessageW(h,EM_SETSEL,offset+range.cpMin,offset+range.cpMax);captureView();return 0;
             }
@@ -3788,12 +3830,13 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             if(auto tab=selectedTab()){
                 auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
                 auto input=textOf(gUrl);
-                if(!gData.activeEnvironment.empty()&&!input.empty()){
+                if(!gData.activeEnvironment.empty()){
                     auto originEnd=request.url.find("://");
                     bool pastedAbsolute=input.find(L"://")!=wstring::npos&&input.find(L"://")==input.find_first_of(L":/?#");
                     if(!pastedAbsolute&&originEnd!=string::npos&&originEnd==request.url.find_first_of(":/?#")){
                         auto origin=request.url.substr(0,request.url.find_first_of("/?#",originEnd+3));
-                        input=toWide(origin)+(input.front()==L'/'?L"":L"/")+input;
+                        // Clearing the visible path must not erase the hidden original host.
+                        input=toWide(origin)+(input.empty()||input.front()==L'/'?L"":L"/")+input;
                     }
                     acceptEditedUrl(input,request);
                     if(pastedAbsolute)showEffectiveRequestUrl(request);
@@ -4014,7 +4057,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             }
             tab->responseHeaders = std::move(result.headers);
             tab->statusCode=result.statusCode;tab->summary=std::to_wstring(result.statusCode)+L" "+result.statusText+L"    "+std::to_wstring(result.durationMs)+L" ms";
-            if(result.truncated)tab->summary+=L" · 响应已截断";
+            if(result.truncated)tab->summary+=TRUNCATED_SUMMARY;
             tab->responseRequest=std::make_unique<RequestSnapshot>(std::move(completion->request));
             tab->responseSummary=tab->summary;tab->oldResponse=false;
             tab->selectionStart=tab->selectionEnd=0;tab->firstVisibleLine=tab->horizontalScroll=0;tab->responseScroll={};tab->findPosition=wstring::npos;tab->findStatus.clear();

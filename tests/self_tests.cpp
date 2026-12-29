@@ -457,6 +457,65 @@ struct LoopbackExchange {
     ~LoopbackExchange(){if(worker.joinable())worker.join();if(listener!=INVALID_SOCKET)closesocket(listener);}
 };
 
+void testOpenApiEncodedForm(bool winsockReady) {
+    const auto document=R"({
+      "openapi":"3.0.3",
+      "components":{"schemas":{
+        "Search":{"type":"object","properties":{
+          "q":{"type":"string","example":"a b+&中","description":"search text"},
+          "page":{"type":"integer","default":2},
+          "active":{"type":"boolean","example":false}
+        }}
+      }},
+      "paths":{
+        "/search":{"post":{"requestBody":{"content":{
+          "Application/X-WWW-Form-Urlencoded ; charset=utf-8":{"schema":{"$ref":"#/components/schemas/Search"}}
+        }}}},
+        "/example":{"post":{"requestBody":{"content":{
+          "application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/Search"},
+            "example":{"page":5,"q":"updated","extra":"!"}}
+        }}}},
+        "/json":{"post":{"requestBody":{"content":{
+          "application/x-www-form-urlencoded":{},"application/json":{"example":{"id":1}}
+        }}}},
+        "/multipart":{"post":{"requestBody":{"content":{
+          "application/json":{"example":{}},"multipart/form-data":{},"application/x-www-form-urlencoded":{}
+        }}}}
+      }
+    })";
+    ApiFolder imported;
+    OpenApiImportSummary summary;
+    std::wstring error;
+    if(!importOpenApiJson(imported,document,false,summary,error)||imported.requests.size()!=4){
+        check(false,"OpenAPI imports URL-encoded and mixed-media requests");
+        return;
+    }
+    const auto& form=*imported.requests[0];
+    check(form.bodyType=="Form URL Encoded"&&form.body.empty()&&
+          sameEntries(form.formFields,{{true,"q","a b+&中","string","search text"},
+                                       {true,"page","2","number",""},{true,"active","false","string",""}}),
+          "URL-encoded forms retain referenced schema examples, defaults and metadata");
+    check(sameEntries(imported.requests[1]->formFields,{{true,"q","updated","string","search text"},
+          {true,"page","5","number",""},{true,"active","false","string",""},{true,"extra","!","string",""}}),
+          "form object examples override schema values in place and append new fields");
+    check(imported.requests[2]->bodyType=="JSON"&&imported.requests[3]->bodyType=="Multipart Form Data",
+          "mixed media retain multipart and JSON priority over URL-encoded forms");
+
+    if(!winsockReady)return;
+    LoopbackExchange server;
+    if(!server.start()){check(false,"URL-encoded loopback server starts");return;}
+    RequestSnapshot request{form.method,"http://127.0.0.1:"+std::to_string(server.port)+form.url,
+                            form.query,form.headers,form.bodyType,form.body,form.formFields};
+    std::atomic<bool> cancel{false};
+    const auto result=executeHttp(request,cancel);
+    server.worker.join();
+    const auto end=server.request.find("\r\n\r\n");
+    check(result.transportSuccess&&server.served&&
+          server.request.find("Content-Type: application/x-www-form-urlencoded\r\n")!=std::string::npos&&
+          end!=std::string::npos&&server.request.substr(end+4)=="q=a+b%2B%26%E4%B8%AD&page=2&active=false",
+          "imported URL-encoded forms send the correct content type and encode UTF-8 values exactly once");
+}
+
 void testResponseFormatting() {
     using std::string;
     const string source = R"({"n":-0.21e+03,"n":[{},[],null],"s":"\u0041\u00e9\u540c\uD83D\uDE80\/\u0022\u005C\u001f\n"})";
@@ -613,6 +672,7 @@ int main() {
 
     testOpenApiPlan();
     testOpenApiParameterOverrides();
+    testOpenApiEncodedForm(winsockReady);
     const std::string openApi=R"({
       "openapi":"3.0.1",
       "servers":[{"url":"https://api.example.com"}],
