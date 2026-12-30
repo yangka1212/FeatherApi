@@ -1,4 +1,6 @@
 #include "platform/files.h"
+#include "platform/encoding.h"
+#include "platform/identity.h"
 #include <cstring>
 #include <filesystem>
 
@@ -20,6 +22,55 @@ bool sameContents(const std::wstring& first, const std::wstring& second) {
     return true;
 }
 
+bool BackupRotation::stage(const std::wstring& path, std::wstring& pending) {
+    if (lock_ || pending.empty()) return false;
+    const auto base = path + L".bak.";
+    // Some SQLite errors release the database write lock before COMMIT
+    // returns. Keep other rotations out until this one is accepted or undone.
+    lock_.handle = CreateFileW((base + L"lock").c_str(), DELETE, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (!lock_) return false;
+    // Shift only the prefix before the first gap. If all slots are full,
+    // keep the oldest backup under a temporary name until the commit.
+    slots_[0] = pending;
+    int gap = 1;
+    for (; gap <= 3; ++gap) {
+        slots_[gap] = base + std::to_wstring(gap);
+        const DWORD attrs = GetFileAttributesW(slots_[gap].c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return false;
+            break;
+        }
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || (gap == 3 && (attrs & FILE_ATTRIBUTE_READONLY))) return false;
+    }
+    if (gap == 4) slots_[4] = base + toWide(newId());
+    gap_ = gap;
+    for (int i = gap - 1; i >= 0; --i) {
+        if (MoveFileExW(slots_[i].c_str(), slots_[i + 1].c_str(), MOVEFILE_WRITE_THROUGH)) continue;
+        undo(i + 1);
+        return false;
+    }
+    pending.clear();
+    return true;
+}
+
+void BackupRotation::undo(int first) noexcept {
+    // Reverse only completed moves. Never overwrite a file created by
+    // another program, or remove an old backup if a move back is blocked.
+    for (int i = first; i < gap_; ++i) {
+        if (!MoveFileExW(slots_[i + 1].c_str(), slots_[i].c_str(), MOVEFILE_WRITE_THROUGH)) break;
+        if (i == 0) DeleteFileW(slots_[0].c_str()); // Our uncommitted snapshot.
+    }
+    gap_ = 0;
+}
+
+BackupRotation::~BackupRotation() { undo(0); }
+
+void BackupRotation::commit() noexcept {
+    if (gap_ == 4) DeleteFileW(slots_[4].c_str());
+    gap_ = 0;
+    lock_.close();
+}
 
 // Use std::filesystem for path manipulation only. Recent static MSVC runtimes
 // can import CreateFile2 (Windows 8+) for filesystem status queries.

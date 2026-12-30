@@ -23,27 +23,39 @@ CaseChange changedFields(const SavePlan::Case& candidate) {
 
 struct Planner {
     const WorkspaceContent& saved;
+    const WorkspaceContent& pending;
+    const std::vector<std::string>& catalog;
     const SaveSelection& selection;
     SaveDelta& delta;
     std::vector<SavePlan::Case>& candidates;
     size_t matched = 0;
 
+    template<class Rows>
+    static const typename Rows::mapped_type* findRow(const Rows& rows, const Rows& newer, const std::string& id) {
+        if (!newer.empty()) {
+            const auto next = newer.find(id);
+            if (next != newer.end()) return &next->second;
+        }
+        const auto original = rows.find(id);
+        return original == rows.end() ? nullptr : &original->second;
+    }
+
     // Compare the incoming catalog in place. Editing an existing request
     // usually leaves the hierarchy untouched, so no catalog copy is needed.
     void emit(std::string_view token) {
         if (!delta.catalog) {
-            if (matched < saved.catalog.size() && saved.catalog[matched] == token) {
+            if (matched < catalog.size() && catalog[matched] == token) {
                 ++matched;
                 return;
             }
-            delta.catalog.emplace(saved.catalog.begin(), saved.catalog.begin() + matched);
+            delta.catalog.emplace(catalog.begin(), catalog.begin() + matched);
         }
         delta.catalog->emplace_back(token);
     }
 
     void visit(const ApiRequest& request) {
-        const auto original = saved.requests.find(request.id);
-        const bool added = original == saved.requests.end();
+        const auto* original = findRow(saved.requests, pending.requests, request.id);
+        const bool added = !original;
         const bool selected = selection.all || selection.requests.count(request.id);
         // A new child requires its parent. A stored parent can keep all of its
         // previous values while the user saves just a case.
@@ -58,25 +70,25 @@ struct Planner {
 
         emit("request");
         emit(request.id);
-        if (added || (selected && !original->second.matches(request)))
+        if (added || (selected && !original->matches(request)))
             delta.requests.push_back(&request);
 
         for (const auto& item : request.cases) {
-            const auto previous = saved.cases.find(item->id);
+            const auto* previous = findRow(saved.cases, pending.cases, item->id);
             // Cloning a request also clones its cases with new IDs.
             const bool include = added || selection.all || selection.cases.count(item->id);
-            if (!include && previous == saved.cases.end()) {
+            if (!include && !previous) {
                 if (item->responseBody.pending()) delta.draftResponses.push_back(item->responseBody);
                 continue;
             }
             emit("case");
             emit(item->id);
             if (!include) continue;
-            if (previous == saved.cases.end()) {
+            if (!previous) {
                 candidates.push_back({item.get(), true, std::nullopt});
                 continue;
             }
-            const auto& prior = previous->second;
+            const auto& prior = *previous;
             const bool payload = !prior.request.matches(*item) || prior.summary != item->responseSummary ||
                                  !sameEntries(prior.headers, item->responseHeaders);
             if (payload || !prior.responseBody.sameSnapshot(item->responseBody))
@@ -120,13 +132,25 @@ void acceptCatalog(WorkspaceContent& saved, const std::vector<std::string>& cata
 }
 }
 
-SavePlan prepareSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection) {
+SavePlan prepareSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection,
+                     const std::vector<const SavePlan*>& pending) {
+    // Only overlay submitted rows. The active worker can still be computing
+    // delta.cases, so read its immutable candidates, never its comparison result.
+    WorkspaceContent newer;
+    const auto* catalog = &saved.catalog;
+    for (const auto* job : pending) {
+        if (job->delta.catalog) catalog = &*job->delta.catalog;
+        for (const auto* request : job->delta.requests)
+            newer.requests.insert_or_assign(request->id, RequestContent::from(*request));
+        for (const auto& c : job->candidates)
+            newer.cases.insert_or_assign(c.row->id, CaseContent::from(*c.row));
+    }
     SavePlan plan;
-    Planner planner{saved, selection, plan.delta, plan.candidates};
+    Planner planner{saved, newer, *catalog, selection, plan.delta, plan.candidates};
     for (const auto& folder : data.folders) planner.visit(*folder);
     // Removing a trailing root folder can leave a strict matching prefix.
-    if (!plan.delta.catalog && planner.matched != saved.catalog.size())
-        plan.delta.catalog.emplace(saved.catalog.begin(), saved.catalog.begin() + planner.matched);
+    if (!plan.delta.catalog && planner.matched != catalog->size())
+        plan.delta.catalog.emplace(catalog->begin(), catalog->begin() + planner.matched);
     return plan;
 }
 

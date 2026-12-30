@@ -45,6 +45,9 @@ struct SavePlan {
     void compareResponses();
 };
 
-SavePlan prepareSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection);
+// Pending snapshots are in submission order. A plan prepared against them
+// may run only after every predecessor has committed successfully.
+SavePlan prepareSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection,
+                     const std::vector<const SavePlan*>& pending = {});
 SaveDelta planSave(const AppData& data, const WorkspaceContent& saved, const SaveSelection& selection);
 void acceptSave(WorkspaceContent& saved, const SaveDelta& delta);

@@ -15,7 +15,7 @@ struct MainWindowServices {
     HRESULT (WINAPI *showTaskDialog)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
     std::function<bool(const AppData&)> saveLayout;
     std::function<bool()> restoreBackup;
-    std::function<std::wstring(const AppData&)> saveConflictCopy;
+    std::function<ConflictCopyResult(const AppData&, ConflictCopyMode)> exportConflictCopy;
     std::function<WorkspaceSave(const AppData&, const SaveDelta&)> saveChanges{};
     std::function<ResponseBody(const std::string&)> storedResponse{};
 };

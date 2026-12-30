@@ -210,7 +210,7 @@ void testRealOpenApi(const std::string& documentUrl, std::atomic<bool>& cancel) 
 
 int main(int argc, char* argv[]) {
     std::string baseUrl = "https://httpbin.org";
-    std::string openApiUrl = "https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.json";
+    std::string openApiUrl = "https://petstore3.swagger.io/api/v3/openapi.json";
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
         if (argument == "--help") {

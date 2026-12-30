@@ -3,6 +3,7 @@
 #include "domain/interaction_state.h"
 #include "application/openapi_import.h"
 #include "application/request_operations.h"
+#include "application/url_query.h"
 #include "infrastructure/http_client.h"
 #include "json/json.h"
 #include "platform/encoding.h"
@@ -283,6 +284,29 @@ void testWorkspaceRecovery(const std::filesystem::path& root) {
           "rotation keeps only the three previous versions in newest-first order");
     check(!writer.restoreBackup()&&fileBytes(path)==versions[4],"a healthy workspace rejects recovery");
 
+    const auto held=CreateFileW(backup(1).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    check(held!=INVALID_HANDLE_VALUE,"hold the latest JSON backup against renaming");
+    if(held!=INVALID_HANDLE_VALUE){
+        data.folders.front()->name="blocked";
+        const auto result=writer.save(data);
+        CloseHandle(held);
+        check(result==WorkspaceSave::BackupFailed && fileBytes(path)==versions[4] &&
+              fileBytes(backup(1))==versions[3] && fileBytes(backup(2))==versions[2] && fileBytes(backup(3))==versions[1],
+              "a blocked JSON rotation preserves all three backups and the current document");
+    }
+
+    // Allow the final version check, but deny the rename over the main file.
+    const auto document=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+    check(document!=INVALID_HANDLE_VALUE,"hold the JSON document against replacement");
+    if(document!=INVALID_HANDLE_VALUE){
+        data.folders.front()->name="failed replacement";
+        const auto result=writer.save(data);
+        CloseHandle(document);
+        check(result==WorkspaceSave::Failed && fileBytes(path)==versions[4] &&
+              fileBytes(backup(1))==versions[3] && fileBytes(backup(2))==versions[2] && fileBytes(backup(3))==versions[1],
+              "a failed JSON replacement rolls back the staged rotation");
+    }
+
     const std::string corrupt="{bad json\r\n";
     std::ofstream(path,std::ios::binary)<<corrupt;
     std::ofstream(backup(1),std::ios::binary)<<R"({"Folders":[{"Requests":{"unreadable":1}}]})";
@@ -308,6 +332,41 @@ void testWorkspaceRecovery(const std::filesystem::path& root) {
     check(deleted.load(other)==WorkspaceLoad::Loaded&&std::filesystem::remove(removed)&&
           deleted.save(other)==WorkspaceSave::Conflict&&!std::filesystem::exists(removed),
           "external removal is not mistaken for permission to re-create the workspace");
+}
+
+void testRepeatedQueryEdits() {
+    const KeyValueEntry a{true, "tag", "a", "string", "first"};
+    const KeyValueEntry b{true, "tag", "b", "number", "second"};
+    const KeyValueEntry c{true, "tag", "c", "file", "third"};
+    const KeyValueEntry other{true, "Tag", "a", "string", "different key"};
+    const KeyValueEntry disabled{false, "tag", "b", "file", "disabled"};
+    const KeyValueEntry added{true, "tag", "new", "", ""};
+    ApiRequest request;
+    request.query = {a, b};
+    updateRequestUrl(request, "/items?tag=b&tag=a");
+    check(sameEntries(request.query, {b, a}), "swapping repeated keys moves type and description with each value");
+
+    request.query = {a, b};
+    updateRequestUrl(request, "/items?tag=b");
+    check(sameEntries(request.query, {b}), "deleting the first occurrence keeps the surviving row's metadata");
+
+    request.query = {a, b};
+    updateRequestUrl(request, "/items?tag=new&tag=a&tag=b");
+    check(sameEntries(request.query, {added, a, b}), "prepending a duplicate does not steal later exact matches");
+    request.query = {a, b};
+    updateRequestUrl(request, "/items?tag=a&tag=new&tag=b");
+    check(sameEntries(request.query, {a, added, b}), "inserting between duplicates leaves the new row unannotated");
+
+    request.query = {a, disabled, b, other, c};
+    updateRequestUrl(request, "/items?tag=edited&Tag=a&t%61g=%63&tag=%61#part");
+    check(request.url == "/items#part" &&
+          sameEntries(request.query, {{true, "tag", "edited", "number", "second"}, disabled, other, c, a}),
+          "decoded exact matches precede edited rows and exclude disabled and differently cased keys");
+
+    const KeyValueEntry anotherA{true, "tag", "a", "number", "another a"};
+    request.query = {a, anotherA, b};
+    updateRequestUrl(request, "/items?tag=b&tag=a&tag=a");
+    check(sameEntries(request.query, {b, a, anotherA}), "identical key-value pairs keep their original relative order");
 }
 
 void testOpenApiParameterOverrides() {
@@ -360,6 +419,156 @@ void testOpenApiParameterOverrides() {
     check(prepareOpenApiImport(swagger,plan,error)&&plan.requests.size()==1&&
           sameEntries(plan.requests[0].query,{{true,"q","","string",""}})&&plan.requests[0].bodyType=="JSON",
           "Swagger overrides clear inherited defaults and preserve a body with the same name");
+}
+
+void testLargeSchemaImports() {
+    constexpr size_t count=512;
+    std::string schemas,paths;
+    for(size_t i=0;i<count;++i){
+        if(i){schemas+=',';paths+=',';}
+        const auto id=std::to_string(i);
+        schemas+="\"N/"+id+"~\":{\"type\":\"integer\",\"default\":"+id+",\"example\":"+id+"}";
+        const auto ref="N~1"+std::to_string(count-1-i)+"~0";
+        paths+="\"/p"+id+R"(":{"get":{"parameters":[{"in":"query","name":"n","schema":{"$ref":"#/components/schemas/)"+
+               ref+R"("}}]}})";
+    }
+    OpenApiImportPlan plan;
+    std::wstring error;
+    const auto document=R"({"openapi":"3.0.3","components":{"schemas":{)"+schemas+R"(}},"paths":{)"+paths+"}}";
+    bool ordered=prepareOpenApiImport(document,plan,error)&&plan.requests.size()==count;
+    for(size_t i=0;ordered&&i<count;++i){
+        const auto& item=plan.requests[i];
+        ordered=item.url=="/p"+std::to_string(i)&&item.query.size()==1&&
+                item.query.front().value==std::to_string(count-1-i);
+    }
+    check(ordered,"large schema lookups honor escaped pointers without reordering paths");
+    const auto swagger=R"({"swagger":"2.0","definitions":{)"+schemas+R"(},"paths":{"/item":{"post":{
+      "parameters":[{"in":"body","name":"item","schema":{"$ref":"#/definitions/N~1511~0"}}]
+    }}}})";
+    check(prepareOpenApiImport(swagger,plan,error)&&plan.requests.size()==1&&plan.requests.front().body=="511",
+          "Swagger resolves escaped names in a large definitions object");
+}
+
+void testLargeOpenApiPathImports() {
+    constexpr size_t count=512;
+    std::string aliases,paths,parameters;
+    for(size_t i=0;i<count;++i){
+        if(i){aliases+=',';paths+=',';parameters+=',';}
+        const auto id=std::to_string(i);
+        const auto reverse=std::to_string(count-1-i);
+        aliases+="\"/alias"+id+R"(":{"$ref":"#/paths/~1base~1)"+reverse+R"(~0"})";
+        paths+="\"/base/"+id+R"(~":{"get":{"parameters":[{"$ref":"#/components/parameters/P~1)"+id+R"(~0"}]}})";
+        parameters+="\"P/"+id+R"(~":{"name":"page","in":"query","example":)"+id+"}";
+    }
+    const auto document=R"({"openapi":"3.0.3","components":{"parameters":{)"+parameters+
+        R"(}},"paths":{)"+aliases+","+paths+R"(,"/missing":{"$ref":"#/paths/~1absent"}}})";
+    OpenApiImportPlan plan;
+    std::wstring error;
+    bool ordered=prepareOpenApiImport(document,plan,error)&&plan.requests.size()==2*count&&plan.skippedOperations==1;
+    for(size_t i=0;ordered&&i<count;++i){
+        const auto& alias=plan.requests[i];
+        const auto& base=plan.requests[count+i];
+        ordered=alias.url=="/alias"+std::to_string(i)&&alias.query.size()==1&&
+                alias.query[0].value==std::to_string(count-1-i)&&
+                base.url=="/base/"+std::to_string(i)+"~"&&base.query.size()==1&&base.query[0].value==std::to_string(i);
+    }
+    check(ordered,"large paths and parameters resolve escaped references in document order and report missing targets");
+}
+
+void testOpenApiPathRefSiblings() {
+    const auto document=R"({
+        "openapi":"3.0.3",
+        "paths":{
+            "/v~":{"delete":{}},
+            "/v~0":{
+                "servers":[{"url":"/base"}],
+                "parameters":[{"name":"n","in":"query","example":1},{"name":"lang","in":"query","example":"en"}],
+                "get":{"summary":"original"}
+            },
+            "/alias":{
+                "$ref":"#/paths/~1v~00",
+                "parameters":[{"name":"n","in":"query","example":2}],
+                "post":{"servers":[{"url":"/post"}]}
+            },
+            "/child":{
+                "$ref":"#/paths/~1alias",
+                "servers":[{"url":"/child-base"}],
+                "get":{"summary":"replacement","parameters":[{"name":"n","in":"query","example":3}]},
+                "patch":{}
+            },
+            "/partial":{"$ref":"#/paths/~1missing","put":{}},
+            "/loop":{"$ref":"#/paths/~1loop","head":{}}
+        }
+    })";
+    OpenApiImportPlan plan;
+    std::wstring error;
+    if(!prepareOpenApiImport(document,plan,error,"https://api.test/spec.json")||plan.requests.size()!=9){
+        check(false,"path references preserve independent methods from every layer");
+        return;
+    }
+    const auto& alias=plan.requests[2];
+    check(alias.method=="GET"&&alias.name=="original"&&alias.url=="https://api.test/base/alias"&&
+          sameEntries(alias.query,{{true,"n","2","string",""},{true,"lang","en","string",""}})&&
+          plan.requests[3].method=="POST"&&plan.requests[3].url=="https://api.test/post/alias",
+          "a literal ~0 in a path resolves once and the alias keeps both inherited and local operations");
+    const auto& child=plan.requests[4];
+    check(child.method=="GET"&&child.name=="replacement"&&child.url=="https://api.test/child-base/child"&&
+          sameEntries(child.query,{{true,"n","3","string",""},{true,"lang","en","string",""}})&&
+          plan.requests[5].method=="POST"&&plan.requests[5].url=="https://api.test/post/child"&&
+          plan.requests[6].method=="PATCH"&&sameEntries(plan.requests[6].query,alias.query),
+          "nested aliases replace a method once and inherit parameters and server overrides by scope");
+    check(plan.skippedOperations==2&&plan.requests[7].method=="PUT"&&plan.requests[8].method=="HEAD",
+          "missing and cyclic references each count once without discarding their local methods");
+}
+
+void testOpenApiServersAndEmptyMedia() {
+    const auto document=R"({
+        "openapi":"3.0.3","servers":[{"url":"https://api.test/v1"}],
+        "paths":{
+            "/items":{
+                "servers":[{"url":"//path.test/v2/"}],
+                "get":{"servers":[]},
+                "patch":{
+                    "summary":"Edit item",
+                    "servers":[{"url":"/patch/"},{"url":"https://unused.test"}],
+                    "requestBody":{"content":{"application/merge-patch+json":{}}}
+                }
+            },
+            "/new":{"servers":[],"post":{"requestBody":{"content":{"application/json":{}}}}},
+            "/other":{"post":{"requestBody":{"content":{"*/*":{}}}}}
+        }
+    })";
+    OpenApiImportPlan plan;
+    std::wstring error;
+    check(prepareOpenApiImport(document,plan,error,"https://docs.test:8443/spec/openapi.json")&&plan.requests.size()==4,
+          "OpenAPI imports operations with local server lists");
+    if(plan.requests.size()!=4)return;
+    const auto& patch=plan.requests[1];
+    check(plan.requests[0].url=="https://path.test/v2/items"&&patch.url=="https://docs.test:8443/patch/items"&&
+          plan.requests[2].url=="https://api.test/v1/new"&&plan.requests[3].url=="https://api.test/v1/other",
+          "operation and path servers override the document and resolve relative URLs against its source");
+    check(patch.bodyType=="JSON"&&patch.body.empty()&&
+          sameEntries(patch.headers,{{true,"Content-Type","application/merge-patch+json","string",""}})&&
+          plan.requests[2].bodyType=="JSON"&&plan.requests[2].body.empty()&&plan.requests[3].bodyType=="None",
+          "explicit JSON media retain the editor and subtype without inventing a sample for empty media");
+
+    ApiFolder target;
+    auto existing=std::make_unique<ApiRequest>();
+    existing->id="existing";existing->method="PATCH";existing->url="https://docs.test:8443/patch/items";
+    existing->name="local";
+    target.requests.push_back(std::move(existing));
+    const auto preview=previewOpenApiImport(target,plan);
+    check(preview.skipped==1&&preview.added==3&&target.requests.size()==1&&target.requests[0]->name=="local",
+          "preview detects a conflict on the operation server without changing the target");
+    const auto applied=applyOpenApiImport(target,plan,true);
+    check(applied.overwritten==1&&applied.added==3&&target.requests.size()==4&&
+          target.requests[0]->id=="existing"&&patch.matches(*target.requests[0]),
+          "apply overwrites the same operation-server request and preserves its identity");
+
+    const auto swagger="\xEF\xBB\xBF" R"({"swagger":"2.0","host":"legacy.test","basePath":"/v1",
+        "paths":{"/ok":{"servers":[{"url":"/ignored"}],"get":{"servers":[{"url":"/ignored"}]}}}})";
+    check(prepareOpenApiImport(swagger,plan,error)&&plan.requests.size()==1&&plan.requests[0].url=="https://legacy.test/v1/ok",
+          "import tolerates a leading UTF-8 BOM and Swagger retains its host and basePath");
 }
 
 void testOpenApiPlan() {
@@ -516,6 +725,73 @@ void testOpenApiEncodedForm(bool winsockReady) {
           "imported URL-encoded forms send the correct content type and encode UTF-8 values exactly once");
 }
 
+void testOpenApiPathRefsAndMedia(bool winsockReady) {
+    const auto document=R"({
+      "openapi":"3.0.3",
+      "components":{"schemas":{
+        "Count":{"type":"integer","default":2,"description":"count"},
+        "Xml":{"type":"string","example":"<item>中文</item>"}
+      }},
+      "paths":{
+        "/base":{
+          "parameters":[{"in":"query","name":"n","schema":{"$ref":"#/components/schemas/Count"}}],
+          "post":{"requestBody":{"content":{"text/plain":{"example":"hello"}}}}
+        },
+        "/alias":{"$ref":"#/paths/~1base"},
+        "/xml":{"post":{
+          "parameters":[{"in":"header","name":"content-type","example":"old"}],
+          "requestBody":{"content":{"application/xml; charset=UTF-8":{"schema":{"$ref":"#/components/schemas/Xml"}}}}
+        }},
+        "/patch":{"patch":{"requestBody":{"content":{
+          "text/plain":{"example":"ignore"},"application/x-www-form-urlencoded":{},
+          "application/merge-patch+json":{"example":{"name":"Ada"}}
+        }}}},
+        "/missing":{"$ref":"#/paths/~1unknown"},
+        "/cycle":{"$ref":"#/paths/~1cycle"},
+        "/broken":{"get":{"$ref":"#/missing"}}
+      }
+    })";
+    OpenApiImportPlan plan;
+    std::wstring error;
+    if(!prepareOpenApiImport(document,plan,error)||plan.requests.size()!=4){
+        check(false,"OpenAPI resolves path references without creating placeholder requests");
+        return;
+    }
+    ApiFolder target;
+    const auto preview=previewOpenApiImport(target,plan);
+    const auto applied=applyOpenApiImport(target,plan,false);
+    check(preview.skippedOperations==3&&applied.skippedOperations==3&&applied.added==4,
+          "missing and cyclic path or operation references are reported in preview and apply");
+    if(target.requests.size()!=4)return;
+    const auto& alias=*target.requests[1];
+    check(alias.method=="POST"&&alias.url=="/alias"&&alias.bodyType=="Raw"&&alias.body=="hello"&&
+          sameEntries(alias.query,{{true,"n","2","number","count"}})&&
+          sameEntries(alias.headers,{{true,"Content-Type","text/plain","string",""}}),
+          "a path alias keeps its URL and inherits the parameters and raw text body");
+    const auto& xml=*target.requests[2];
+    check(xml.bodyType=="Raw"&&xml.body=="<item>中文</item>"&&
+          sameEntries(xml.headers,{{true,"content-type","application/xml; charset=UTF-8","string",""}}),
+          "XML uses a referenced text example and replaces an existing content type in place");
+    const auto& patch=*target.requests[3];
+    check(patch.bodyType=="JSON"&&prettyJson(patch.body.text(),true)==R"({"name":"Ada"})"&&
+          sameEntries(patch.headers,{{true,"Content-Type","application/merge-patch+json","string",""}}),
+          "structured JSON media retain their content type and take priority over form and text");
+
+    if(!winsockReady)return;
+    LoopbackExchange server;
+    if(!server.start()){check(false,"plain text loopback server starts");return;}
+    RequestSnapshot request{alias.method,"http://127.0.0.1:"+std::to_string(server.port)+alias.url,
+                            alias.query,alias.headers,alias.bodyType,alias.body,alias.formFields};
+    std::atomic<bool> cancel{false};
+    const auto result=executeHttp(request,cancel);
+    server.worker.join();
+    const auto end=server.request.find("\r\n\r\n");
+    check(result.transportSuccess&&server.served&&server.request.rfind("POST /alias?n=2 ",0)==0&&
+          server.request.find("Content-Type: text/plain\r\n")!=std::string::npos&&
+          end!=std::string::npos&&server.request.substr(end+4)=="hello",
+          "an imported plain text example sends its original bytes without JSON quoting");
+}
+
 void testResponseFormatting() {
     using std::string;
     const string source = R"({"n":-0.21e+03,"n":[{},[],null],"s":"\u0041\u00e9\u540c\uD83D\uDE80\/\u0022\u005C\u001f\n"})";
@@ -599,11 +875,19 @@ int main() {
     original.query[0].type="string";original.query[0].description="user name";
     original.bodyType="JSON";original.body=R"({"name":"张三"})";
     auto requestCase=std::make_unique<ApiRequestCase>();requestCase->id=newId();requestCase->name="成功";original.cases.push_back(std::move(requestCase));
+    original.cases[0]->bodyType = "Raw";
+    original.cases[0]->body = "第一行\r\nsecond line";
     auto copy=cloneRequest(original);
     check(copy->id!=original.id,"clone gives request a new id");
     check(copy->name=="用户详情 - 副本","clone uses WPF-compatible copy suffix");
     check(copy->query.size()==1&&copy->query[0].value=="张三","clone preserves Unicode params");
     check(copy->cases.size()==1&&copy->cases[0]->id!=original.cases[0]->id,"clone gives cases new ids");
+    check(copy->body.sameSnapshot(original.body) && copy->cases[0]->body.sameSnapshot(original.cases[0]->body),
+          "cloned requests and cases share their original immutable request text");
+    copy->body = "{}";
+    copy->cases[0]->body.clear();
+    check(original.body == R"({"name":"张三"})" && original.cases[0]->body == "第一行\r\nsecond line",
+          "editing the clone leaves both original request bodies intact");
     check(copy->query[0].type=="string"&&copy->query[0].description=="user name","clone preserves parameter metadata");
     auto baseline=RequestContent::from(original);auto restored=cloneRequest(original);baseline.apply(*restored);
     check(baseline==RequestContent::from(*restored)&&restored->id!=original.id,"editing baseline restores content without changing identity");
@@ -631,6 +915,10 @@ int main() {
     check(loaded.sidebarWidth==275&&loaded.requestPanelHeight==360,"storage preserves panel settings");
     check(loaded.folders.size()==1&&!loaded.folders[0]->expanded&&loaded.folders[0]->requests[0]->name=="用户详情 - 副本","storage round-trips nested request data");
     check(loaded.folders[0]->requests[0]->headers.back().value==toUtf8(longField),"storage preserves long Unicode fields");
+    const auto& reloaded = *loaded.folders[0]->requests[0];
+    check(reloaded.body == original.body && reloaded.cases.size() == 1 &&
+          reloaded.cases[0]->body == original.cases[0]->body,
+          "request and case bodies round-trip through the existing JSON fields");
     HANDLE locked=CreateFileW(dataPath.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
     check(locked!=INVALID_HANDLE_VALUE,"storage target locks for failure test");
     check(loaded.environmentHosts.empty(),"workspace file contains no environment settings");
@@ -670,9 +958,15 @@ int main() {
     testLargeWorkspace();
     std::error_code cleanupError;std::filesystem::remove_all(tempRoot,cleanupError);
 
+    testRepeatedQueryEdits();
     testOpenApiPlan();
+    testLargeSchemaImports();
+    testLargeOpenApiPathImports();
+    testOpenApiPathRefSiblings();
+    testOpenApiServersAndEmptyMedia();
     testOpenApiParameterOverrides();
     testOpenApiEncodedForm(winsockReady);
+    testOpenApiPathRefsAndMedia(winsockReady);
     const std::string openApi=R"({
       "openapi":"3.0.1",
       "servers":[{"url":"https://api.example.com"}],
@@ -694,13 +988,13 @@ int main() {
     check(target.children[0]->requests[0]->query[0].type=="number"&&target.children[0]->requests[0]->query[0].description=="page number","OpenAPI parameter metadata imports");
     check(target.children[0]->requests[0]->query[1].type=="file","OpenAPI binary parameter imports as file");
     check(target.children[0]->requests[1]->bodyType=="JSON","OpenAPI JSON body imports");
-    check(target.children[0]->requests[1]->body.find("\"name\"")!=std::string::npos,"OpenAPI schema creates JSON sample");
+    check(target.children[0]->requests[1]->body.text().find("\"name\"")!=std::string::npos,"OpenAPI schema creates JSON sample");
     for(const std::string token: {"9007199254740993","18446744073709551615","0.1234567890123456789","1.234567890123456789e+123","1e400","-0"}) {
         std::string document=R"({"openapi":"3.0.1","paths":{"/number":{"post":{"parameters":[{"in":"query","name":"n","schema":{"type":"number","default":)"+token+R"(}}],"requestBody":{"content":{"application/json":{"example":{"n":)"+token+R"(}}}}}}}})";
         ApiFolder numbers;OpenApiImportSummary summary;
         bool imported=importOpenApiJson(numbers,document,false,summary,error);
         check(imported&&numbers.requests.size()==1,"numeric example imports");
-        if(imported&&numbers.requests.size()==1){check(numbers.requests[0]->body.find(token)!=std::string::npos,"JSON body preserves numeric spelling and precision");check(numbers.requests[0]->query.size()==1&&numbers.requests[0]->query[0].value==token,"parameter default preserves numeric precision");}
+        if(imported&&numbers.requests.size()==1){check(numbers.requests[0]->body.text().find(token)!=std::string::npos,"JSON body preserves numeric spelling and precision");check(numbers.requests[0]->query.size()==1&&numbers.requests[0]->query[0].value==token,"parameter default preserves numeric precision");}
     }
     const std::string multipart=R"({"openapi":"3.0.4","paths":{"/api/Reconciliation/import":{"post":{"summary":"导入账单","requestBody":{"content":{"multipart/form-data":{"schema":{"type":"object","properties":{"File":{"type":"string","format":"binary","description":"账单文件"},"SourceName":{"type":"string","description":"渠道名称"},"Cycle":{"type":"string","format":"date-time"},"OrderWeek":{"type":"integer","format":"int32"}}}}}}}}}})";
     ApiFolder multipartTarget;multipartTarget.id=newId();OpenApiImportSummary multipartSummary;
@@ -729,7 +1023,7 @@ int main() {
     check(importOpenApiJson(refs,referenced,false,refSummary,error),"OpenAPI local refs import");
     check(refSummary.added==2&&refs.children.size()==2,"multiple tags duplicate operation into each folder");
     check(refs.children[0]->requests[0]->query[0].value=="2","parameter schema default imports");
-    check(refs.children[0]->requests[0]->body.find("Ada")!=std::string::npos,"referenced schema example builds body");
+    check(refs.children[0]->requests[0]->body.text().find("Ada")!=std::string::npos,"referenced schema example builds body");
     auto keptId=refs.children[0]->requests[0]->id;
     auto keptCase=std::make_unique<ApiRequestCase>();keptCase->id=newId();refs.children[0]->requests[0]->cases.push_back(std::move(keptCase));
     OpenApiImportSummary refOverwrite;

@@ -4,7 +4,7 @@ param(
     [ValidateRange(100, 599)][int]$ExpectedStatus,
     [ValidateNotNullOrEmpty()][string]$ExpectedBodyFragment,
     [ValidateNotNullOrEmpty()][string]$LiveBaseUrl = 'https://httpbin.org',
-    [ValidateNotNullOrEmpty()][string]$OpenApiUrl = 'https://raw.githubusercontent.com/openai/openai-openapi/main/openapi.json',
+    [ValidateNotNullOrEmpty()][string]$OpenApiUrl = 'https://petstore3.swagger.io/api/v3/openapi.json',
     [switch]$SkipOpenApiImport,
     [string]$ErrorUrl,
     [ValidateRange(100, 599)][int]$ErrorStatus,

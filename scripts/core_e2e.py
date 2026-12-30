@@ -59,7 +59,6 @@ TCM_GETITEMCOUNT = 0x1304
 CB_GETCOUNT = 0x0146
 CB_SETCURSEL = 0x014E
 CBN_SELCHANGE = 1
-VK_DOWN = 0x28
 VK_RETURN = 0x0D
 GW_CHILD = 5
 GW_HWNDNEXT = 2
@@ -142,8 +141,6 @@ def configure_more_win32(window: Win32Window) -> None:
     u.IsWindowEnabled.restype = wintypes.BOOL
     u.IsIconic.argtypes = [wintypes.HWND]
     u.IsIconic.restype = wintypes.BOOL
-    u.SetForegroundWindow.argtypes = [wintypes.HWND]
-    u.SetForegroundWindow.restype = wintypes.BOOL
 
 
 def tcp_rows(family: int) -> list[tuple[int, int]]:
@@ -389,21 +386,13 @@ def edit_entry(window: Win32Window, process, row: int, column: int,
           lambda: not window.user32.IsWindow(editor), process)
 
 
-def choose_post_method(window: Win32Window, process, timeout: float) -> None:
-    # The method selector uses TrackPopupMenu(TPM_RETURNCMD). Queue native
-    # key events into that menu rather than altering the button caption.
-    window.user32.SetForegroundWindow(window.hwnd)
-    post(window, window.control(IDC_METHOD), BM_CLICK)
-    menu = until("请求方法菜单", timeout,
-                 lambda: top_level(window, "#32768"), process)
-    # Menu message loops process queued key events even when the test runner
-    # cannot move the physical cursor in a restricted desktop session.
-    for code in (VK_DOWN, VK_DOWN, VK_RETURN):
-        post(window, menu, WM_KEYDOWN, code)
-    until("请求方法菜单关闭", timeout,
-          lambda: not top_level(window, "#32768"), process)
+def choose_post_method(window: Win32Window) -> None:
+    combo = window.control(IDC_METHOD)
+    require(class_name(window, combo).lower() == "combobox", "请求方法控件不是下拉框")
+    require(window.send(combo, CB_SETCURSEL, 1) == 1, "无法选择 POST")
+    window.send(window.hwnd, WM_COMMAND, (CBN_SELCHANGE << 16) | IDC_METHOD, combo)
     actual = window.text(IDC_METHOD)
-    require(actual == "POST", f"方法菜单选中 {actual!r}，期望 'POST'")
+    require(actual == "POST", f"请求方法下拉框选中 {actual!r}，期望 'POST'")
 
 
 def minimize_and_restore(window: Win32Window, process,
@@ -569,7 +558,7 @@ def run(args: argparse.Namespace) -> None:
             prompt(window, process, IDM_FOLDER_ADD_REQUEST, NEW_REQUEST,
                    "新增接口", args.dialog_timeout)
             require(window.text(IDC_URL) == "", "新建接口未在正式编辑器打开")
-            choose_post_method(window, process, args.dialog_timeout)
+            choose_post_method(window)
             window.set_text(IDC_URL, request_url)
             click_tab(window, IDC_EDITOR_TABS, 1)
             edit_entry(window, process, 0, 1, "X-Core-E2E", args.dialog_timeout)

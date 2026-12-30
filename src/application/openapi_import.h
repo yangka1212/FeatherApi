@@ -20,6 +20,8 @@ struct OpenApiImportPlan {
     };
     std::vector<Group> groups;
     std::vector<RequestContent> requests;
+    // An unresolved path reference counts once, as its methods are unknown.
+    int skippedOperations = 0;
 };
 
 bool prepareOpenApiImport(const std::string& document, OpenApiImportPlan& plan, std::wstring& error,

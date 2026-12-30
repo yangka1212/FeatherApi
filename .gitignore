@@ -19,6 +19,11 @@ build/
 cmake-build-*/
 CMakeUserPresets.json
 
+# Local Windows release and preview packages
+/dist/FeatherApi-*-win-x64*.exe
+/dist/FeatherApi-*-win-x64*.zip
+/dist/FeatherApi-*-win-x64*-SHA256SUMS.txt
+
 # Local IDE and OS files
 .vscode/
 .idea/

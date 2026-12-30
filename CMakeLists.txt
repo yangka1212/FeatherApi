@@ -116,7 +116,7 @@ if(BUILD_TESTING)
   target_link_libraries(FeatherApiUiTests PRIVATE
     FeatherApplication FeatherInfrastructure FeatherJson FeatherPlatform comctl32 comdlg32 shlwapi)
   add_test(NAME FeatherApiUiTests COMMAND FeatherApiUiTests --test)
-  foreach(scenario locked retry recover)
+  foreach(scenario locked retry recover loading)
     add_test(NAME Workspace_${scenario} COMMAND FeatherApiUiTests --${scenario})
     set_tests_properties(Workspace_${scenario} PROPERTIES TIMEOUT 15)
   endforeach()

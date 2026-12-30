@@ -12,16 +12,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-real.ps1
 
 需要 Windows x64、Visual Studio C++ x64 工具及 Windows SDK、CMake 3.20+、Ninja、Python 3.10+，并允许访问公网测试服务。端到端测试会启动实际 GUI，因此不能在没有交互桌面的 Windows Session 0 中运行。
 
-Live HTTP 默认连接 [httpbin.org](https://httpbin.org)，它是实际远程 HTTP 服务，不是本机 mock。程序会发送 GET、POST、PUT、PATCH、DELETE，核对查询参数、自定义请求头、JSON、URL 编码表单、真实文件 multipart、重定向和 HTTP 404。也可用 `-LiveBaseUrl` 为网络测试、核心 GUI 流程和响应样式截图统一指定支持这些路径与 httpbin 格式回显的真实服务：
+Live HTTP 默认连接 [httpbin.org](https://httpbin.org)。程序会发送 GET、POST、PUT、PATCH、DELETE，核对查询参数、自定义请求头、JSON、URL 编码表单、真实文件 multipart、重定向和 HTTP 404。可用 `-LiveBaseUrl` 为 WinHTTP 测试、核心 GUI 流程和响应样式截图统一指定兼容 httpbin 的回显服务。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-real.ps1 `
   -LiveBaseUrl 'https://httpbin.example.com'
 ```
 
-脚本还会通过正式 WinHTTP 代码下载并导入[官方 OpenAI OpenAPI JSON 规范](https://github.com/openai/openai-openapi/blob/main/openapi.json)，随后在正式 GUI 中再次验证在线导入和落盘。可用 `-OpenApiUrl` 指定另一份真实在线 JSON 规范；`-SkipOpenApiImport` 会明确跳过这两个导入场景。
+脚本通过正式 WinHTTP 代码下载并导入 [Swagger Petstore 的 OpenAPI 文档](https://petstore3.swagger.io/api/v3/openapi.json)，随后在正式 GUI 中再次验证在线导入和落盘。可用 `-OpenApiUrl` 指定其他 HTTPS JSON 文档。文档须在 5 MiB 以内，超过上限时程序会停止导入。使用 `-SkipOpenApiImport` 会跳过这两个导入场景。
 
-默认端到端目标是公开的 [GitHub 仓库 API](https://api.github.com/repos/yangka1212/FeatherApi)，预期 HTTP 200 响应包含 `"full_name":"yangka1212/FeatherApi"`；脚本还会请求同域的不存在资源，检查真实 HTTP 404 响应。结果依赖该服务与当前网络状态。也可以指定自己的真实 API：
+正式 EXE 的网络与数据测试单独配置地址。默认请求 [httpbin 的 GET 接口](https://httpbin.org/get)，检查 HTTP 200 响应中回显的 `"url":"https://httpbin.org/get"`，再请求同站点的 `/featherapi-missing`，检查 HTTP 404 和正文中的 `Not Found`。可用 `-Url` 和 `-ExpectedBodyFragment` 指定自己的主接口和预期内容。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-real.ps1 `
@@ -58,8 +58,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-real.ps1 `
 
 所有 GUI 脚本会检查程序是否提前退出及正常关闭的退出码。视觉截图由独立辅助进程执行，默认每张最多等待 15 秒；可单独运行 `visual_e2e.py --capture-timeout 20` 调整。截图超时会终止辅助进程、记录诊断并清理测试 EXE。
 
-受限沙箱中曾出现 WinHTTP/Schannel HTTPS 凭据初始化错误；在正常主机网络权限下，GitHub API 的 HTTPS 请求已返回 HTTP 200。这表明沙箱权限会影响网络测试结果。若默认目标失败，先确认当前会话的代理、证书、DNS、访问权限、httpbin 可用性与 GitHub API 限流情况，再用你实际使用的服务重测。
+受限沙箱中曾出现 WinHTTP/Schannel HTTPS 凭据初始化错误。若默认目标失败，先确认当前会话的代理、证书、DNS、访问权限以及 httpbin 和 Swagger Petstore 的可用性，再用实际使用的服务重测。
 
-视觉脚本只把实际运行过的显示器 DPI 记为已验证。当前测试机实际 DPI 为 96；150% / 200% 缩放和多屏需要在对应真实显示设置下分别运行。托管桌面若无法对屏幕 DC 使用 BitBlt，脚本会对正式 HWND 使用 PrintWindow 捕获实际窗口渲染，并在报告中记录方式。
+视觉脚本只把实际运行过的显示器 DPI 记为已验证。其他缩放比例和多屏需要在对应显示设置下分别运行。托管桌面若无法对屏幕 DC 使用 BitBlt，脚本会对正式 HWND 使用 PrintWindow 捕获实际窗口渲染，并在报告中记录方式。
 
 自动化检查无法替代中文输入法、不同 Windows 版本、复杂 hover/focus 状态和整体审美的人工复核。业务认证、代理、证书链、大文件上传与长时间请求，及安装包/便携包运行，还需在对应真实环境验证。

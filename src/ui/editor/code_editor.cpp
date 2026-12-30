@@ -9,6 +9,37 @@
 namespace codeEditor {
 using std::wstring;
 
+// Win32 text controls stop at NUL. Use its visible control picture, and
+// quote literal control pictures with the ESC picture to keep them distinct.
+static constexpr wchar_t nulPicture = L'\u2400', escapePicture = L'\u241B';
+
+void escapeBodyNuls(wstring& text) {
+    const auto extra = std::count_if(text.begin(), text.end(), [](wchar_t ch) {
+        return ch == nulPicture || ch == escapePicture;
+    });
+    size_t src = text.size();
+    text.resize(src + extra);
+    size_t dst = text.size();
+    while (src) {
+        const auto ch = text[--src];
+        text[--dst] = ch == L'\0' ? nulPicture : ch;
+        if (ch == nulPicture || ch == escapePicture) text[--dst] = escapePicture;
+    }
+}
+
+void unescapeBodyNuls(wstring& text) {
+    size_t dst = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const auto ch = text[i];
+        if (ch == escapePicture && i + 1 < text.size() &&
+            (text[i + 1] == nulPicture || text[i + 1] == escapePicture))
+            text[dst++] = text[++i];
+        else
+            text[dst++] = ch == nulPicture ? L'\0' : ch;
+    }
+    text.resize(dst);
+}
+
 void initialize(HWND editor) {
     SendMessageW(editor, EM_SETBKGNDCOLOR, 0, ui::theme::COLOR_EDITOR_FACE);
     SendMessageW(editor, EM_SETTARGETDEVICE, 0, 1);

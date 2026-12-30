@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,6 +16,34 @@ struct KeyValueEntry {
     std::string value;
     std::string type;
     std::string description;
+};
+
+// Editing replaces the UTF-8 text. Saved baselines, queued writes and HTTP
+// workers keep their original bytes without copying them on every snapshot.
+class RequestBody {
+public:
+    RequestBody() = default;
+    explicit RequestBody(std::string value) {
+        if (!value.empty()) data_ = std::make_shared<const std::string>(std::move(value));
+    }
+    RequestBody& operator=(std::string value) {
+        return *this = RequestBody(std::move(value));
+    }
+    const std::string& text() const {
+        static const std::string emptyText;
+        return data_ ? *data_ : emptyText;
+    }
+    bool empty() const { return !data_; }
+    size_t size() const { return data_ ? data_->size() : 0; }
+    void clear() { data_.reset(); }
+    bool sameSnapshot(const RequestBody& other) const { return data_ == other.data_; }
+    bool operator==(const RequestBody& other) const {
+        return sameSnapshot(other) || text() == other.text();
+    }
+    bool operator==(std::string_view other) const { return std::string_view(text()) == other; }
+
+private:
+    std::shared_ptr<const std::string> data_;
 };
 
 // A saved case, its editing tab and the undo baseline can share the same
@@ -85,7 +114,7 @@ struct ApiRequestCase {
     std::vector<KeyValueEntry> query;
     std::vector<KeyValueEntry> headers;
     std::string bodyType = "None";
-    std::string body;
+    RequestBody body;
     std::vector<KeyValueEntry> formFields;
     std::string responseSummary;
     ResponseBody responseBody;
@@ -100,7 +129,7 @@ struct ApiRequest {
     std::vector<KeyValueEntry> query;
     std::vector<KeyValueEntry> headers;
     std::string bodyType = "None";
-    std::string body;
+    RequestBody body;
     std::vector<KeyValueEntry> formFields;
     std::vector<std::unique_ptr<ApiRequestCase>> cases;
 };
@@ -132,7 +161,7 @@ struct RequestSnapshot {
     std::vector<KeyValueEntry> query;
     std::vector<KeyValueEntry> headers;
     std::string bodyType;
-    std::string body;
+    RequestBody body;
     std::vector<KeyValueEntry> formFields;
 };
 

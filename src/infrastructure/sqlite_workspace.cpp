@@ -79,19 +79,30 @@ public:
         return sqlite3_column_int(stmt_.get(), index);
     }
     string text(int index, bool blob = false) const {
+        const auto* value = column(index, blob);
+        return value ? string(value, sqlite3_column_bytes(stmt_.get(), index)) : string{};
+    }
+    // The SELECT materializes the whole BLOB, including overflow pages.
+    // Let SQLite own these bytes until the next step instead of copying them.
+    void verifyBlob(int index) const { column(index, true); }
+
+private:
+    const char* column(int index, bool blob) const {
         require(sqlite3_column_type(stmt_.get(), index) == (blob ? SQLITE_BLOB : SQLITE_TEXT));
         const auto* value = static_cast<const char*>(sqlite3_column_blob(stmt_.get(), index));
-        int size = sqlite3_column_bytes(stmt_.get(), index);
-        if (!value && sqlite3_errcode(sqlite3_db_handle(stmt_.get())) == SQLITE_NOMEM)
-            throw Failure{SQLITE_NOMEM};
-        return size ? string(value, size) : string{};
+        if (!value) {
+            if (sqlite3_errcode(sqlite3_db_handle(stmt_.get())) == SQLITE_NOMEM)
+                throw Failure{SQLITE_NOMEM};
+            require(sqlite3_column_bytes(stmt_.get(), index) == 0);
+        }
+        return value;
     }
 };
 
 struct Temporary {
     wstring path;
     explicit Temporary(const wstring& target) : path(target + L"." + toWide(newId()) + L".tmp") {}
-    ~Temporary() { DeleteFileW(path.c_str()); }
+    ~Temporary() { if (!path.empty()) DeleteFileW(path.c_str()); }
 };
 
 constexpr auto schema = R"sql(
@@ -308,15 +319,6 @@ bool snapshot(const Database& db, const wstring& path, const wstring& destinatio
     return true;
 }
 
-bool publishBackup(const wstring& path, const Temporary& pending) {
-    const wstring base = path + L".bak.";
-    for (int i = 2; i >= 1; --i) {
-        if (!MoveFileExW((base + std::to_wstring(i)).c_str(), (base + std::to_wstring(i + 1)).c_str(),
-                         MOVEFILE_REPLACE_EXISTING) && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
-    }
-    return MoveFileExW(pending.path.c_str(), (base + L"1").c_str(), MOVEFILE_WRITE_THROUGH) != FALSE;
-}
-
 wstring databasePath(const wstring& legacy) {
     if (legacy.empty()) return {};
     fs::path file(legacy);
@@ -356,40 +358,53 @@ struct SqliteWorkspace::Session {
     // Replacing either BLOB starts a new identity for future readers.
     using Columns = std::pair<string, string>;
     struct Revision {
-        std::mutex mutex;
         string value;
-        std::unique_ptr<Columns> retired;
+        std::unique_ptr<const Columns> retired;
         explicit Revision(string token):value(std::move(token)){}
     };
+    // Readers can outlive this session. They share only the publication lock
+    // and their revision, never the workspace, maps or writer connection.
+    std::shared_ptr<std::mutex> publication = std::make_shared<std::mutex>();
     struct StoredResponse {
         std::shared_ptr<Revision> revision;
         ResponseBody body;
     };
     std::unordered_map<string, StoredResponse> revisions;
 
+    static bool readColumns(const wstring& path, const string& id, const string& token,
+                            string& raw, string& pretty) {
+        Database db(path, SQLITE_OPEN_READONLY);
+        Statement row(db, "SELECT raw,pretty FROM cases WHERE id=? AND version=?");
+        row.bind(1, id);
+        row.bind(2, token);
+        if (!row.row()) return false;
+        raw = row.text(0, true);
+        pretty = row.text(1, true);
+        return true;
+    }
+
     ResponseBody response(const wstring& path, const string& id) {
         auto& stored = revisions.at(id);
         if (stored.body.pending()) return stored.body;
         stored.revision = std::make_shared<Revision>(cases.at(id));
-        stored.body = ResponseBody::deferred([path, id, version = stored.revision](string& raw, string& pretty) {
+        stored.body = ResponseBody::deferred([path, id, version = stored.revision, gate = publication]
+                                             (string& raw, string& pretty) {
             try {
-                string token;
-                {
-                    std::lock_guard<std::mutex> guard(version->mutex);
-                    if (version->retired) {
-                        raw = version->retired->first;
-                        pretty = version->retired->second;
-                        return true;
-                    }
-                    token = version->value;
+                std::unique_lock<std::mutex> lock(*gate);
+                while (!version->retired) {
+                    const auto token = version->value;
+                    lock.unlock();
+                    // Drop the SQLite read lock before waiting for a commit.
+                    if (readColumns(path, id, token, raw, pretty)) return true;
+                    lock.lock();
+                    // Retry only a local metadata advance. External edits and
+                    // body replacements must never yield a different snapshot.
+                    if (!version->retired && token == version->value) return false;
                 }
-                Database db(path, SQLITE_OPEN_READONLY);
-                Statement row(db, "SELECT raw,pretty FROM cases WHERE id=? AND version=?");
-                row.bind(1, id);
-                row.bind(2, token);
-                if (!row.row()) return false;
-                raw = row.text(0, true);
-                pretty = row.text(1, true);
+                const auto& retained = *version->retired; // Immutable for the remaining lifetime of version.
+                lock.unlock();
+                raw = retained.first;
+                pretty = retained.second;
                 return true;
             } catch (const Failure&) {
                 return false;
@@ -455,7 +470,8 @@ struct SqliteWorkspace::Session {
         return retained;
     }
 
-    void read(const wstring& path, AppData& data, bool verifyBodies = false) {
+    enum class ReadMode { Open, VerifyMigration, VerifyBackup };
+    void read(const wstring& path, AppData& data, ReadMode mode = ReadMode::Open) {
         Database db(path);
         db.exec("BEGIN");
         Statement version(db, "PRAGMA user_version");
@@ -477,7 +493,7 @@ struct SqliteWorkspace::Session {
         const string query = string(R"sql(
             SELECT c.kind,c.id,c.parent,c.position,c.name,c.expanded,
                    r.payload,r.version,t.payload,t.version,)sql") +
-            (verifyBodies ? "t.raw,t.pretty" : "typeof(t.raw),typeof(t.pretty)") + R"sql(
+            (mode == ReadMode::Open ? "typeof(t.raw),typeof(t.pretty)" : "t.raw,t.pretty") + R"sql(
             FROM catalog c
             LEFT JOIN requests r ON c.kind='request' AND r.id=c.id
             LEFT JOIN cases t ON c.kind='case' AND t.id=c.id
@@ -493,16 +509,22 @@ struct SqliteWorkspace::Session {
                 require(request && request->id == item.parent);
                 auto child = workspace_codec::parseCase(rows.text(8));
                 require(child && child->id == item.id);
-                const auto revision = rows.text(9);
-                cases.emplace(item.id, revision);
-                revisions.try_emplace(item.id);
-                if (verifyBodies) {
-                    child->responseBody = ResponseBody(rows.text(10, true), rows.text(11, true));
+                cases.emplace(item.id, rows.text(9));
+                if (mode == ReadMode::VerifyBackup) {
+                    // Validate the entire row, then release its parsed fields.
+                    // No reader or response from this temporary file escapes.
+                    rows.verifyBlob(10);
+                    rows.verifyBlob(11);
                 } else {
-                    require(rows.text(10) == "blob" && rows.text(11) == "blob");
-                    child->responseBody = response(path, item.id);
+                    revisions.try_emplace(item.id);
+                    if (mode == ReadMode::VerifyMigration) {
+                        child->responseBody = ResponseBody(rows.text(10, true), rows.text(11, true));
+                    } else {
+                        require(rows.text(10) == "blob" && rows.text(11) == "blob");
+                        child->responseBody = response(path, item.id);
+                    }
+                    request->cases.push_back(std::move(child));
                 }
-                request->cases.push_back(std::move(child));
             } else {
                 while (!parents.empty() && parents.back()->id != item.parent) parents.pop_back();
                 if (item.kind == "folder") {
@@ -519,6 +541,7 @@ struct SqliteWorkspace::Session {
                     require(item.kind == "request" && !parents.empty());
                     auto loaded = workspace_codec::parseRequest(rows.text(6));
                     require(loaded && loaded->id == item.id);
+                    if (mode == ReadMode::VerifyBackup) loaded->body.clear();
                     request = loaded.get();
                     requests.emplace(item.id, rows.text(7));
                     parents.back()->requests.push_back(std::move(loaded));
@@ -574,17 +597,26 @@ struct SqliteWorkspace::Session {
             }
             checkCounts(db, nr, nc);
         }
-        // Do not displace good backups on a stale write. Publish only once
-        // every row version has matched, while rollback is still possible.
-        if (backup) {
-            if (!publishBackup(path, *backup)) throw WorkspaceSave::BackupFailed;
-            hasBackup = true;
-        }
-        db.exec("COMMIT");
-        for (auto& [id, columns] : retained) {
-            auto& revision = *revisions.at(id).revision;
-            std::lock_guard<std::mutex> guard(revision.mutex);
-            revision.retired = std::move(columns);
+        // Stage only after every row version has matched. A failed COMMIT
+        // unwinds the rotation before closing the writer connection.
+        winFiles::BackupRotation rotation;
+        if (backup && !rotation.stage(path, backup->path)) throw WorkspaceSave::BackupFailed;
+        {
+            // A missed SELECT must see the corresponding revision advance or
+            // draft retirement even if it raced the SQLite commit itself.
+            std::lock_guard<std::mutex> guard(*publication);
+            db.exec("COMMIT");
+            if (backup) {
+                rotation.commit();
+                hasBackup = true;
+            }
+            for (auto& [id, columns] : retained)
+                revisions.at(id).revision->retired = std::move(columns);
+            for (const auto& change : delta.cases) {
+                if (change.raw || change.pretty) continue;
+                auto& revision = revisions.at(change.row->id).revision;
+                if (revision) revision->value = token;
+            }
         }
         if (delta.catalog) {
             for (const auto& [key, item] : catalog) {
@@ -600,13 +632,6 @@ struct SqliteWorkspace::Session {
             const auto& id = change.row->id;
             cases[id] = token;
             if (change.raw || change.pretty) revisions[id] = {};
-            else {
-                auto& stored = revisions.at(id);
-                if (!stored.revision) continue;
-                auto& revision = *stored.revision;
-                std::lock_guard<std::mutex> guard(revision.mutex);
-                revision.value = token;
-            }
         }
     }
 };
@@ -643,7 +668,7 @@ WorkspaceLoad SqliteWorkspace::load(AppData& data) {
         Temporary prepared(path_);
         try {
             createDatabase(prepared.path, source);
-            loaded->read(prepared.path, contents, true);
+            loaded->read(prepared.path, contents, Session::ReadMode::VerifyMigration);
             require(WorkspaceContent::from(source).matches(contents));
             if (legacy_.publishMigration(prepared.path, path_, source)) {
                 // Temporary filenames cease to exist after publication.
@@ -708,8 +733,12 @@ bool SqliteWorkspace::saveLayout(const AppData& data) {
     return session_ && legacy_.saveLayout(data);
 }
 
+ConflictCopyResult SqliteWorkspace::exportConflictCopy(const AppData& data, ConflictCopyMode mode) const {
+    return session_ ? legacy_.exportConflictCopy(data, mode) : ConflictCopyResult{};
+}
+
 wstring SqliteWorkspace::saveConflictCopy(const AppData& data) const {
-    return session_ ? legacy_.saveConflictCopy(data) : wstring{};
+    return exportConflictCopy(data, ConflictCopyMode::Complete).path;
 }
 
 bool SqliteWorkspace::restoreBackup() {
@@ -724,7 +753,7 @@ bool SqliteWorkspace::restoreBackup() {
         if (!CopyFileW(file.c_str(), candidate.path.c_str(), TRUE)) continue;
         try {
             AppData restored;
-            Session{}.read(candidate.path, restored, true);
+            Session{}.read(candidate.path, restored, Session::ReadMode::VerifyBackup);
         } catch (const Failure&) {
             continue;
         }

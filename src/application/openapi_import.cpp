@@ -2,6 +2,8 @@
 #include "domain/normalization.h"
 #include "json/detail/value.h"
 #include "platform/identity.h"
+#include <algorithm>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -18,19 +20,82 @@ string resolveImportBase(string baseUrl,const string& sourceUrl){
     if(baseUrl.find("://")!=string::npos)return baseUrl;
     return combineUrl(origin,baseUrl);
 }
-const Json* resolveRef(const Json& root,const Json* value,int depth=0) {
-    if(!value||depth>16||!value->object())return value;
-    auto reference=value->get("$ref");if(!reference)return value;string path=reference->text();
-    if(path.rfind("#/",0)!=0)return value;const Json* current=&root;size_t start=2;
-    while(start<=path.size()){
-        size_t slash=path.find('/',start);string segment=path.substr(start,slash==string::npos?string::npos:slash-start);
-        size_t pos=0;while((pos=segment.find("~1",pos))!=string::npos)segment.replace(pos,2,"/");pos=0;while((pos=segment.find("~0",pos))!=string::npos)segment.replace(pos,2,"~");
-        current=current?current->get(segment.c_str()):nullptr;if(!current)return value;if(slash==string::npos)break;start=slash+1;
-    }
-    return resolveRef(root,current,depth+1);
+
+// An absent or empty servers list inherits the enclosing scope. Relative
+// overrides use the document origin, just like a top-level server URL.
+string serverBase(const Json& scope,const string& sourceUrl) {
+    const auto* servers=scope.get("servers");
+    if(!servers||!servers->array()||servers->array()->empty())return {};
+    auto url=trimText(getText(servers->array()->front(),"url"));
+    return url.empty()?string{}:resolveImportBase(std::move(url),sourceUrl);
 }
 
-Json sampleFromSchema(const Json& root,const Json* source,int depth=0) {
+// Only reference lookup needs an index. The parsed document stays immutable,
+// so names and values can be borrowed until this import finishes.
+struct ImportSource {
+    using Index=std::unordered_map<std::string_view,const Json*>;
+    const Json& document;
+    std::unordered_map<const Json*,Index> indices;
+
+    explicit ImportSource(const Json& source):document(source) {}
+
+    const Json* lookup(const Json* parent,const string& name) {
+        constexpr size_t indexThreshold=64;
+        const auto* entries=parent->object();
+        if(!entries||entries->size()<indexThreshold)return parent->get(name.c_str());
+        // Large paths, shared parameters and schemas all use JSON pointers.
+        const auto [slot,created]=indices.try_emplace(parent);
+        auto& index=slot->second;
+        if(created){
+            index.reserve(entries->size());
+            for(const auto& [key,value]:*entries)index.emplace(key,&value);
+        }
+        const auto found=index.find(name);
+        return found==index.end()?nullptr:found->second;
+    }
+};
+
+const Json* referenceTarget(ImportSource& root,const Json& reference) {
+    const auto path=reference.text();
+    if(path.rfind("#/",0)!=0)return nullptr;
+    const Json* current=&root.document;
+    string segment;
+    for(size_t pos=2;pos<=path.size();++pos){
+        segment.clear();
+        // Decode each escape once. In particular, "~00" names a literal "~0".
+        while(pos<path.size()&&path[pos]!='/'){
+            char c=path[pos++];
+            if(c=='~'&&pos<path.size()&&(path[pos]=='0'||path[pos]=='1'))
+                c=path[pos++]=='0'?'~':'/';
+            segment+=c;
+        }
+        current=root.lookup(current,segment);
+        if(!current)return nullptr;
+    }
+    return current;
+}
+
+constexpr size_t maxRefHops=17;
+
+const Json* resolveRef(ImportSource& root,const Json* value) {
+    for(size_t hop=0;value&&hop<maxRefHops;++hop){
+        const auto* reference=value->get("$ref");
+        if(!reference)break;
+        const auto* target=referenceTarget(root,*reference);
+        if(!target)break;
+        value=target;
+    }
+    return value;
+}
+
+const Json* resolveOperationObject(ImportSource& root,const Json& source) {
+    const auto* resolved=resolveRef(root,&source);
+    // resolveRef leaves the reference intact for missing, external or cyclic
+    // references. Such a placeholder cannot describe an operation.
+    return resolved->object()&&!resolved->get("$ref")?resolved:nullptr;
+}
+
+Json sampleFromSchema(ImportSource& root,const Json* source,int depth=0) {
     if(depth>4||!source)return Json();const Json* schema=resolveRef(root,source);
     if(auto example=schema->get("example"))return *resolveRef(root,example);
     string type=getText(*schema,"type");
@@ -44,33 +109,32 @@ string scalarText(const Json* value) {
     if(auto number=std::get_if<JsonNumber>(&value->value))return number->token;return jsonText(*value);
 }
 
-string parameterValue(const Json& root,const Json& parameter) {
+string parameterValue(const Json& parameter,const Json* schema) {
     if(auto example=parameter.get("example"))return scalarText(example);
     if(auto value=parameter.get("default"))return scalarText(value);
-    if(auto schema=resolveRef(root,parameter.get("schema")))if(auto value=schema->get("default"))return scalarText(value);
+    if(schema)if(auto value=schema->get("default"))return scalarText(value);
     return {};
 }
 
-string parameterType(const Json& root,const Json& parameter) {
-    const Json* schema=resolveRef(root,parameter.get("schema"));string type=schema?getText(*schema,"type"):getText(parameter,"type");
-    string format=schema?getText(*schema,"format"):getText(parameter,"format");
+string parameterType(const Json& definition) {
+    const auto type=getText(definition,"type"),format=getText(definition,"format");
     if(equalsIgnoreCase(type,"integer")||equalsIgnoreCase(type,"int")||equalsIgnoreCase(type,"number"))return "number";
     if(equalsIgnoreCase(type,"file")||(equalsIgnoreCase(type,"string")&&equalsIgnoreCase(format,"binary")))return "file";
     return "string";
 }
-string parameterDescription(const Json& root,const Json& parameter) {
+string parameterDescription(const Json& parameter,const Json* schema) {
     string description=getText(parameter,"description");if(!description.empty())return description;
-    if(const Json* schema=resolveRef(root,parameter.get("schema")))return getText(*schema,"description");return {};
+    return schema?getText(*schema,"description"):string{};
 }
 
-const Json* mediaExample(const Json& root,const Json& media) {
+const Json* mediaExample(ImportSource& root,const Json& media) {
     if(auto example=media.get("example"))return resolveRef(root,example);
     const auto* examples=media.get("examples");
     if(!examples||!examples->object()||examples->object()->empty())return nullptr;
     return resolveRef(root,&examples->object()->front().second)->get("value");
 }
 
-void appendFormFields(const Json& root,const Json& media,bool multipart,std::vector<KeyValueEntry>& fields) {
+void appendFormFields(ImportSource& root,const Json& media,bool multipart,std::vector<KeyValueEntry>& fields) {
     const auto* schema=resolveRef(root,media.get("schema"));
     const auto* properties=schema?schema->get("properties"):nullptr;
     if(properties&&properties->object()){
@@ -101,10 +165,15 @@ void appendFormFields(const Json& root,const Json& media,bool multipart,std::vec
     }
 }
 
-bool bodySample(const Json& root,const Json* media,string& output) {
-    media=resolveRef(root,media);if(!media)return false;
-    if(auto example=mediaExample(root,*media)){output=jsonText(*example);return true;}
-    if(auto schema=media->get("schema")){output=jsonText(sampleFromSchema(root,schema));return true;}return false;
+void setContentType(RequestContent& request,const string& mediaType) {
+    if(mediaType.empty()||mediaType.find_first_of("\r\n\0",0,3)!=string::npos)return;
+    for(auto& header:request.headers){
+        if(equalsIgnoreCase(trimText(header.key),"Content-Type")){
+            header.value=mediaType;
+            return;
+        }
+    }
+    request.headers.push_back({true,"Content-Type",mediaType,"string",{}});
 }
 
 string folded(string value) {
@@ -112,13 +181,58 @@ string folded(string value) {
     return value;
 }
 
-void readParameters(const Json& root,const Json* pathParameters,const Json* operationParameters,
+// Process the referenced path first so nearer aliases can override individual
+// methods and parameters without losing unrelated declarations.
+struct PathItem {
+    std::vector<const Json*> parameters;
+    std::vector<std::pair<string,const Json*>> operations;
+    string base;
+
+    bool read(ImportSource& root,const Json& path,bool openApi,const string& sourceUrl) {
+        parameters.clear();
+        operations.clear();
+        base.clear();
+        const Json* layers[maxRefHops+1];
+        size_t count=0;
+        const auto* item=&path;
+        bool resolved=false;
+        while(item&&item->object()&&count<=maxRefHops){
+            if(std::find(layers,layers+count,item)!=layers+count)break;
+            layers[count++]=item;
+            const auto* reference=item->get("$ref");
+            if(!reference){resolved=true;break;}
+            if(count>maxRefHops)break;
+            item=referenceTarget(root,*reference);
+        }
+        const char* methods[]={"get","post","put","patch","delete","head","options"};
+        while(count){
+            const auto* layer=layers[--count];
+            if(const auto* params=layer->get("parameters"))parameters.push_back(params);
+            if(openApi){
+                auto server=serverBase(*layer,sourceUrl);
+                if(!server.empty())base=std::move(server);
+            }
+            for(const auto& [name,operation]:*layer->object()){
+                const auto method=folded(name);
+                if(std::find(std::begin(methods),std::end(methods),method)==std::end(methods))continue;
+                const auto found=std::find_if(operations.begin(),operations.end(),
+                    [&](const auto& entry){return entry.first==method;});
+                if(found==operations.end())operations.emplace_back(method,&operation);
+                else found->second=&operation;
+            }
+        }
+        return resolved;
+    }
+};
+
+void readParameters(ImportSource& root,const std::vector<const Json*>& pathParameters,const Json* operationParameters,
                     RequestContent& request) {
-    if(!pathParameters&&!operationParameters)return;
+    if(pathParameters.empty()&&!operationParameters)return;
     // Operation parameters replace inherited entries in place. Only HTTP header
     // names are case-insensitive, and each location has its own namespace.
     std::unordered_map<string,size_t> queryPositions,headerPositions;
-    for(const auto* parameters:{pathParameters,operationParameters}){
+    for(size_t i=0;i<=pathParameters.size();++i){
+        const auto* parameters=i<pathParameters.size()?pathParameters[i]:operationParameters;
         if(!parameters||!parameters->array())continue;
         for(const auto& unresolved:*parameters->array()){
             const Json* parameter=resolveRef(root,&unresolved);
@@ -139,38 +253,70 @@ void readParameters(const Json& root,const Json* pathParameters,const Json* oper
             auto& positions=query?queryPositions:headerPositions;
             const auto [position,added]=positions.try_emplace(query?key:folded(key),entries.size());
             if(added)entries.emplace_back();
-            entries[position->second]={true,key,parameterValue(root,*parameter),parameterType(root,*parameter),
-                                       parameterDescription(root,*parameter)};
+            const auto* schema=resolveRef(root,parameter->get("schema"));
+            entries[position->second]={true,key,parameterValue(*parameter,schema),parameterType(schema?*schema:*parameter),
+                                       parameterDescription(*parameter,schema)};
         }
     }
 }
 
-void readRequestBody(const Json& root,const Json& operation,RequestContent& request) {
+// Higher values take precedence when an operation offers multiple encodings.
+enum class BodyMedia { Other, Wildcard, Text, Form, SuffixJson, Json, Multipart };
+
+BodyMedia bodyMedia(const string& name) {
+    const auto type=folded(trimText(name.substr(0,name.find(';'))));
+    if(type=="multipart/form-data")return BodyMedia::Multipart;
+    if(type=="application/json")return BodyMedia::Json;
+    if(type.find('*')!=string::npos)return BodyMedia::Wildcard;
+    if(type.size()>5&&type.compare(type.size()-5,5,"+json")==0)return BodyMedia::SuffixJson;
+    if(type=="application/x-www-form-urlencoded")return BodyMedia::Form;
+    if(type.rfind("text/",0)==0||type=="application/xml"||
+       (type.size()>4&&type.compare(type.size()-4,4,"+xml")==0))return BodyMedia::Text;
+    return BodyMedia::Other;
+}
+
+void readRequestBody(ImportSource& root,const Json& operation,RequestContent& request) {
     const auto* body=resolveRef(root,operation.get("requestBody"));
     const auto* content=body?body->get("content"):nullptr;
     if(!content||!content->object()||content->object()->empty())return;
-    const Json* multipartMedia=nullptr;
-    const Json* jsonMedia=nullptr;
-    const Json* encodedMedia=nullptr;
+    const auto* selected=&content->object()->front();
+    auto kind=BodyMedia::Other;
     for(const auto& candidate:*content->object()){
-        const auto type=trimText(candidate.first.substr(0,candidate.first.find(';')));
-        if(containsIgnoreCase(type,"multipart/form-data"))multipartMedia=&candidate.second;
-        else if(!jsonMedia&&containsIgnoreCase(type,"application/json"))jsonMedia=&candidate.second;
-        else if(!encodedMedia&&equalsIgnoreCase(type,"application/x-www-form-urlencoded"))encodedMedia=&candidate.second;
-    }
-    if(multipartMedia||(!jsonMedia&&encodedMedia)){
-        const bool multipart=multipartMedia!=nullptr;
-        request.bodyType=multipart?"Multipart Form Data":"Form URL Encoded";
-        const auto* media=resolveRef(root,multipart?multipartMedia:encodedMedia);
-        appendFormFields(root,*media,multipart,request.formFields);
-    }else{
-        const auto* media=jsonMedia?jsonMedia:&content->object()->front().second;
-        string sample;
-        if(bodySample(root,media,sample)){
-            request.bodyType="JSON";
-            request.body=std::move(sample);
+        const auto format=bodyMedia(candidate.first);
+        if(format>kind){
+            kind=format;
+            selected=&candidate;
         }
     }
+    const auto* media=resolveRef(root,&selected->second);
+    if(kind==BodyMedia::Multipart||kind==BodyMedia::Form){
+        const bool multipart=kind==BodyMedia::Multipart;
+        request.bodyType=multipart?"Multipart Form Data":"Form URL Encoded";
+        appendFormFields(root,*media,multipart,request.formFields);
+        return;
+    }
+
+    const auto* sample=mediaExample(root,*media);
+    const auto* schema=media->get("schema");
+    if(kind==BodyMedia::Json||kind==BodyMedia::SuffixJson||kind==BodyMedia::Wildcard){
+        if(kind==BodyMedia::Wildcard&&!sample&&!schema)return;
+        request.bodyType="JSON";
+        if(sample)request.body=jsonText(*sample);
+        else if(schema)request.body=jsonText(sampleFromSchema(root,schema));
+        if(kind==BodyMedia::SuffixJson)setContentType(request,trimText(selected->first));
+        return;
+    }
+
+    // A text or XML example is already the wire representation. Do not
+    // introduce JSON quotes, escapes or a generated JSON object for it.
+    if(!sample&&schema){
+        schema=resolveRef(root,schema);
+        sample=schema->get("example");
+        if(!sample)sample=schema->get("default");
+    }
+    request.bodyType="Raw";
+    if(sample&&!sample->array()&&!sample->object())request.body=scalarText(sample);
+    setContentType(request,trimText(selected->first));
 }
 
 // The first matching folder and first matching request win, as in the tree.
@@ -180,6 +326,7 @@ template<class Folder>
 OpenApiImportSummary processImport(Folder& target,const OpenApiImportPlan& plan,bool overwrite,
                                    std::unordered_set<string>* changedRequests = nullptr) {
     OpenApiImportSummary summary;
+    summary.skippedOperations=plan.skippedOperations;
     std::unordered_map<string,Folder*> children;
     children.reserve(target.children.size());
     for(const auto& child:target.children)children.try_emplace(folded(child->name),child.get());
@@ -239,40 +386,42 @@ bool prepareOpenApiImport(const string& document,OpenApiImportPlan& plan,wstring
     const auto cancelled=[&](){return cancel&&cancel->load(std::memory_order_relaxed);};
     if(cancelled())return false;
     Json root;
-    if(!Parser(document).parse(root)||!root.object()){error=L"OpenAPI 文档不是有效的 JSON。";return false;}
+    const bool parsed=document.compare(0,3,"\xEF\xBB\xBF")==0
+        ? Parser(document.substr(3)).parse(root) : Parser(document).parse(root);
+    if(!parsed||!root.object()){error=L"OpenAPI 文档不是有效的 JSON。";return false;}
     const bool openApi=root.get("openapi")!=nullptr;
     if(!openApi&&getText(root,"swagger").rfind("2.",0)!=0){error=L"文档中未找到 openapi 或 swagger 版本字段。";return false;}
     const auto* paths=root.get("paths");
     if(!paths||!paths->object()){error=L"文档中未找到 paths 节点。";return false;}
     string baseUrl;
     if(openApi){
-        if(auto servers=root.get("servers");servers&&servers->array()&&!servers->array()->empty())
-            baseUrl=getText(servers->array()->front(),"url");
+        baseUrl=serverBase(root,sourceUrl);
+        if(baseUrl.empty())baseUrl=sourceOrigin(sourceUrl);
     }else{
         string scheme="https";
         if(auto schemes=root.get("schemes");schemes&&schemes->array()&&!schemes->array()->empty())
             scheme=schemes->array()->front().text("https");
         const auto host=getText(root,"host"),basePath=getText(root,"basePath");
-        baseUrl=host.empty()?basePath:scheme+"://"+host+basePath;
+        baseUrl=resolveImportBase(host.empty()?basePath:scheme+"://"+host+basePath,sourceUrl);
     }
-    baseUrl=resolveImportBase(baseUrl,sourceUrl);
+    ImportSource source(root);
     OpenApiImportPlan pending;
     pending.requests.reserve(paths->object()->size());
     std::unordered_map<string,size_t> groups;
     std::vector<std::unordered_set<string>> seen;
-    const char* methods[]={"get","post","put","patch","delete","head","options"};
+    PathItem pathItem;
     for(const auto& path:*paths->object()){
         if(cancelled())return false;
-        const auto* operations=path.second.object();
-        if(!operations)continue;
-        const auto* parameters=path.second.get("parameters");
-        for(const auto& entry:*operations){
-            const auto method=folded(entry.first);
-            if(std::find(std::begin(methods),std::end(methods),method)==std::end(methods))continue;
-            const auto* operation=resolveRef(root,&entry.second);
-            if(!operation||!operation->object())continue;
+        if(!path.second.object())continue;
+        // Count a broken path reference once, but keep its local methods.
+        if(!pathItem.read(source,path.second,openApi,sourceUrl))++pending.skippedOperations;
+        const auto& inheritedBase=pathItem.base.empty()?baseUrl:pathItem.base;
+        for(const auto& [method,entry]:pathItem.operations){
+            const auto* operation=resolveOperationObject(source,*entry);
+            if(!operation){++pending.skippedOperations;continue;}
 
-            const string url=combineUrl(baseUrl,path.first);
+            const auto operationBase=openApi?serverBase(*operation,sourceUrl):string{};
+            const string url=combineUrl(operationBase.empty()?inheritedBase:operationBase,path.first);
             const string key=method+"|"+folded(url);
             bool include=false;
             auto addTag=[&](const string& tag){
@@ -306,8 +455,8 @@ bool prepareOpenApiImport(const string& document,OpenApiImportPlan& plan,wstring
             const auto fallback=request.method+" "+path.first;
             request.name=trimText(getText(*operation,"summary",getText(*operation,"operationId",getText(*operation,"description",fallback))));
             if(request.name.empty())request.name=fallback;
-            readParameters(root,parameters,operation->get("parameters"),request);
-            if(openApi)readRequestBody(root,*operation,request);
+            readParameters(source,pathItem.parameters,operation->get("parameters"),request);
+            if(openApi)readRequestBody(source,*operation,request);
         }
     }
     if(cancelled())return false;

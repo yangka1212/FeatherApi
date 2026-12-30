@@ -82,7 +82,12 @@ std::unique_ptr<ApiFolder> readFolder(const Json& json) {
 }
 
 void writeEntries(JsonWriter& out,const std::vector<KeyValueEntry>& values){out<<'[';for(size_t i=0;i<values.size();++i){if(i)out<<',';out<<"{\"IsEnabled\":"<<(values[i].enabled?"true":"false")<<",\"Key\":";escape(out,values[i].key);out<<",\"Value\":";escape(out,values[i].value);out<<",\"Type\":";escape(out,values[i].type);out<<",\"Description\":";escape(out,values[i].description);out<<'}';}out<<']';}
-void writeCase(JsonWriter& out, const ApiRequestCase& c, bool includeBody = true) {
+struct ConflictExport {
+    ConflictCopyMode mode;
+    std::vector<string> missing;
+};
+
+void writeCase(JsonWriter& out, const ApiRequestCase& c, bool includeBody, ConflictExport* copy = nullptr) {
     out << "{\"Id\":"; escape(out, c.id);
     out << ",\"Name\":"; escape(out, c.name);
     out << ",\"Method\":"; escape(out, c.method);
@@ -90,26 +95,35 @@ void writeCase(JsonWriter& out, const ApiRequestCase& c, bool includeBody = true
     out << ",\"QueryParams\":"; writeEntries(out, c.query);
     out << ",\"Headers\":"; writeEntries(out, c.headers);
     out << ",\"BodyType\":"; escape(out, c.bodyType);
-    out << ",\"BodyContent\":"; escape(out, c.body);
+    out << ",\"BodyContent\":"; escape(out, c.body.text());
     out << ",\"FormFields\":"; writeEntries(out, c.formFields);
-    out << ",\"ResponseSummary\":"; escape(out, c.responseSummary);
+    if (!out.good()) return;
     auto response = c.responseBody;
-    if (includeBody) {
-        if (!response.load()) {
+    if (includeBody && !response.load()) {
+        if (copy) copy->missing.push_back(c.id);
+        if (!copy || copy->mode != ConflictCopyMode::Drafts) {
             out.fail();
             return;
         }
-        out << ",\"ResponseRawBody\":"; escape(out, response.raw());
-    }
-    // Missing or empty formatting falls back to raw. Preserve distinct legacy
-    // formatting verbatim, including truncation notices and line endings.
-    if (includeBody && response.hasFormatting()) {
-        out << ",\"ResponsePrettyBody\":"; escape(out, response.formatted());
+        // Keep the metadata for manual recovery without displaying a successful
+        // empty response if a legacy reader opens this explicitly partial copy.
+        out << ",\"ResponseBodyUnavailable\":true,\"OriginalResponseSummary\":";
+        escape(out, c.responseSummary);
+    } else {
+        out << ",\"ResponseSummary\":"; escape(out, c.responseSummary);
+        if (includeBody) {
+            out << ",\"ResponseRawBody\":"; escape(out, response.raw());
+            // Empty formatting falls back to raw. Preserve distinct legacy
+            // formatting verbatim, including truncation notices and line endings.
+            if (response.hasFormatting()) {
+                out << ",\"ResponsePrettyBody\":"; escape(out, response.formatted());
+            }
+        }
     }
     out << ",\"ResponseHeaders\":"; writeEntries(out, c.responseHeaders);
     out << '}';
 }
-void writeRequest(JsonWriter& out, const ApiRequest& r, bool includeCases = true) {
+void writeRequest(JsonWriter& out, const ApiRequest& r, bool includeCases, ConflictExport* copy = nullptr) {
     out << "{\"Id\":"; escape(out, r.id);
     out << ",\"Name\":"; escape(out, r.name);
     out << ",\"Method\":"; escape(out, r.method);
@@ -117,19 +131,33 @@ void writeRequest(JsonWriter& out, const ApiRequest& r, bool includeCases = true
     out << ",\"QueryParams\":"; writeEntries(out, r.query);
     out << ",\"Headers\":"; writeEntries(out, r.headers);
     out << ",\"BodyType\":"; escape(out, r.bodyType);
-    out << ",\"BodyContent\":"; escape(out, r.body);
+    out << ",\"BodyContent\":"; escape(out, r.body.text());
     out << ",\"FormFields\":"; writeEntries(out, r.formFields);
     if (includeCases) {
         out << ",\"Cases\":[";
-        for (size_t i = 0; i < r.cases.size(); ++i) {
+        for (size_t i = 0; i < r.cases.size() && out.good(); ++i) {
             if (i) out << ',';
-            writeCase(out, *r.cases[i]);
+            writeCase(out, *r.cases[i], true, copy);
         }
         out << ']';
     }
     out << '}';
 }
-void writeFolder(JsonWriter& out,const ApiFolder& f){out<<"{\"Id\":";escape(out,f.id);out<<",\"Name\":";escape(out,f.name);out<<",\"IsExpanded\":"<<(f.expanded?"true":"false")<<",\"Children\":[";for(size_t i=0;i<f.children.size();++i){if(i)out<<',';writeFolder(out,*f.children[i]);}out<<"],\"Requests\":[";for(size_t i=0;i<f.requests.size();++i){if(i)out<<',';writeRequest(out,*f.requests[i]);}out<<"]}";}
+void writeFolder(JsonWriter& out, const ApiFolder& folder, ConflictExport* copy) {
+    out << "{\"Id\":"; escape(out, folder.id);
+    out << ",\"Name\":"; escape(out, folder.name);
+    out << ",\"IsExpanded\":" << (folder.expanded ? "true" : "false") << ",\"Children\":[";
+    for (size_t i = 0; i < folder.children.size() && out.good(); ++i) {
+        if (i) out << ',';
+        writeFolder(out, *folder.children[i], copy);
+    }
+    out << "],\"Requests\":[";
+    for (size_t i = 0; i < folder.requests.size() && out.good(); ++i) {
+        if (i) out << ',';
+        writeRequest(out, *folder.requests[i], true, copy);
+    }
+    out << "]}";
+}
 
 }
 
@@ -360,16 +388,25 @@ void writePanels(JsonWriter& out, const AppData& data) {
         << ",\"RequestPanelHeightManual\":" << (data.requestPanelHeightManual ? "true" : "false");
 }
 
-bool writeWorkspace(PendingFile& out, const AppData& data) {
+bool writeWorkspace(PendingFile& out, const AppData& data, ConflictExport* copy = nullptr) {
     if (!out.good()) return false;
     out << "{\"Settings\":{";
     writePanels(out, data);
     out << "},\"Folders\":[";
-    for (size_t i = 0; i < data.folders.size(); ++i) {
+    for (size_t i = 0; i < data.folders.size() && out.good(); ++i) {
         if (i) out << ',';
-        writeFolder(out, *data.folders[i]);
+        writeFolder(out, *data.folders[i], copy);
     }
-    out << "]}";
+    out << ']';
+    if (copy && copy->mode == ConflictCopyMode::Drafts) {
+        out << ",\"MissingResponseCaseIds\":[";
+        for (size_t i = 0; i < copy->missing.size() && out.good(); ++i) {
+            if (i) out << ',';
+            escape(out, copy->missing[i]);
+        }
+        out << ']';
+    }
+    out << '}';
     return out.finish();
 }
 
@@ -415,21 +452,15 @@ void loadLayout(const wstring& path, AppData& data) {
     });
 }
 
-bool backupPrevious(const wstring& path, const string& previous) {
+bool backupPrevious(const wstring& path, const string& previous, winFiles::BackupRotation& rotation) {
     const auto base = path + L".bak.";
     string last;
     const auto status = readBytes(base + L"1", last);
     if (status == ReadResult::Error) return false;
-    // A previous attempt may have created the backup but failed to replace a locked file.
+    // A previous attempt may already have published this exact snapshot.
     if (status == ReadResult::Ok && last == previous) return true;
     PendingFile pending(base + L"1");
-    if (!pending.write(previous)) return false;
-    if (status == ReadResult::Ok) {
-        if (!MoveFileExW((base + L"2").c_str(), (base + L"3").c_str(), MOVEFILE_REPLACE_EXISTING)
-            && GetLastError() != ERROR_FILE_NOT_FOUND) return false;
-        if (!MoveFileExW((base + L"1").c_str(), (base + L"2").c_str(), MOVEFILE_REPLACE_EXISTING)) return false;
-    }
-    return pending.commit(base + L"1", false);
+    return pending.write(previous) && rotation.stage(path, pending.path);
 }
 } // namespace
 
@@ -469,11 +500,25 @@ static bool entries(const Json& obj, const char* key, std::vector<KeyValueEntry>
     }
     return true;
 }
+// The parsed SQLite record is temporary. Transfer its potentially large body
+// directly to the shared snapshot, preserving the strict string type check.
+static bool takeBody(Json& obj, RequestBody& body) {
+    auto* fields = std::get_if<Json::Object>(&obj.value);
+    if (!fields) return false;
+    for (auto& [key, node] : *fields) {
+        if (key != "BodyContent") continue;
+        auto* text = std::get_if<string>(&node.value);
+        if (!text) return false;
+        body = std::move(*text);
+        return true;
+    }
+    return false;
+}
 template<class Row>
-bool readRecord(const Json& obj, Row& row) {
+bool readRecord(Json& obj, Row& row) {
     return field(obj, "Id", row.id) && field(obj, "Name", row.name) &&
            field(obj, "Method", row.method) && field(obj, "Url", row.url) &&
-           field(obj, "BodyType", row.bodyType) && field(obj, "BodyContent", row.body) &&
+           field(obj, "BodyType", row.bodyType) && takeBody(obj, row.body) &&
            entries(obj, "QueryParams", row.query) && entries(obj, "Headers", row.headers) &&
            entries(obj, "FormFields", row.formFields) && !obj.get("Cases");
 }
@@ -654,9 +699,11 @@ WorkspaceSave WorkspaceStore::save(const AppData& data) {
     }
     if (changed) {
         if (revision_) {
-            if (!backupPrevious(path_, current)) return WorkspaceSave::BackupFailed;
+            winFiles::BackupRotation rotation;
+            if (!backupPrevious(path_, current, rotation)) return WorkspaceSave::BackupFailed;
             const auto saved = pending.replaceUnchanged(path_, current);
             if (saved != WorkspaceSave::Saved) return saved;
+            rotation.commit();
         } else if (!pending.commit(path_, false)) {
             return GetLastError() == ERROR_ALREADY_EXISTS ? WorkspaceSave::Conflict : WorkspaceSave::Failed;
         }
@@ -687,10 +734,19 @@ bool WorkspaceStore::restoreBackup() {
     return false;
 }
 
-wstring WorkspaceStore::saveConflictCopy(const AppData& data) const {
+ConflictCopyResult WorkspaceStore::exportConflictCopy(const AppData& data, ConflictCopyMode mode) const {
     if (state_ != WorkspaceLoad::Loaded && state_ != WorkspaceLoad::Missing) return {};
-    const auto copy = path_ + L".conflict-" + toWide(newId()) + L".json";
-    PendingFile pending(copy);
-    if (!writeWorkspace(pending, data) || !pending.commit(copy, false)) return {};
-    return copy;
+    auto target = path_ + (mode == ConflictCopyMode::Drafts ? L".drafts-" : L".conflict-") + toWide(newId()) + L".json";
+    PendingFile pending(target);
+    ConflictExport copy{mode, {}};
+    if (!writeWorkspace(pending, data, &copy)) {
+        if (mode == ConflictCopyMode::Complete) return {{}, std::move(copy.missing)};
+        return {};
+    }
+    if (!pending.commit(target, false)) return {};
+    return {std::move(target), std::move(copy.missing)};
+}
+
+wstring WorkspaceStore::saveConflictCopy(const AppData& data) const {
+    return exportConflictCopy(data, ConflictCopyMode::Complete).path;
 }

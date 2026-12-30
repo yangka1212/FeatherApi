@@ -572,7 +572,7 @@ def check_loaded_ui(native: Native, window: Win32Window, shot: Screenshot,
                (37, 99, 235), "发送按钮品牌蓝")
     color_near(shot.pixel(rects["method"].left + dpi_scale(dpi, 7),
                           (rects["method"].top + rects["method"].bottom) // 2),
-               (255, 255, 255), "请求方式下拉框白色底面")
+               (241, 249, 245), "GET 请求方式下拉框的主题底色")
     selected_tab_underline(native, window, shot, IDC_EDITOR_TABS, "编辑标签")
     selected_tab_underline(native, window, shot, IDC_RESPONSE_TABS, "响应标签")
     # WM_GETTEXT and IsWindowVisible can both pass while the owner-drawn Save

@@ -1,6 +1,7 @@
 #include "application/request_operations.h"
 #include "infrastructure/sqlite_workspace.h"
 #include "platform/encoding.h"
+#include "platform/files.h"
 #include "platform/identity.h"
 #include "platform/windows.h"
 #include <sqlite3.h>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 
@@ -192,6 +194,62 @@ void migrationAndSaving() {
     check(read(json) == "{}", "no new saves leaked into the old JSON");
 }
 
+void conflictDraftExport() {
+    Sandbox tmp;
+    const auto json = tmp.root / "data.json";
+    const auto db = tmp.root / "data.db";
+    write(json, seed);
+    Client first(json), other(json);
+    first.at(0).cases[0]->name = "renamed elsewhere";
+    check(first.save({false, {}, {"test"}}) == WorkspaceSave::Saved, "rename advances the case revision");
+    const auto saved = read(db);
+    auto& item = *other.at(0).cases[0];
+    item.body = "case draft";
+    other.at(1).url = "another draft";
+    check(item.responseBody.pending() && other.save({false, {}, {"test"}}) == WorkspaceSave::Conflict,
+          "a second instance editing the renamed case must resolve the conflict");
+
+    const auto complete = other.store.exportConflictCopy(other.data, ConflictCopyMode::Complete);
+    check(complete.path.empty() && complete.missingResponseIds == std::vector<string>{"test"} &&
+          other.store.saveConflictCopy(other.data).empty(),
+          "complete export reports the stale body and never publishes a partial copy");
+    for (const auto& entry : fs::directory_iterator(tmp.root)) {
+        if (entry.path().filename().wstring().find(L"data.json.conflict-") == 0)
+            throw std::runtime_error("incomplete export left a conflict file");
+    }
+
+    // A second draft can share the stale reader but must be listed by its own ID.
+    auto& duplicate = *other.at(1).cases.emplace_back(std::make_unique<ApiRequestCase>(item));
+    duplicate.id = "copy\"id";
+    const auto drafts = other.store.exportConflictCopy(other.data, ConflictCopyMode::Drafts);
+    AppData loaded;
+    check(fs::path(drafts.path).filename().wstring().find(L"data.json.drafts-") == 0 &&
+          drafts.missingResponseIds == std::vector<string>{item.id, duplicate.id} &&
+          loadAppDataFromPath(drafts.path, loaded), "draft copy lists all unavailable cases and reopens as JSON");
+    const auto bytes = read(drafts.path);
+    const auto& requests = loaded.folders.at(0)->requests;
+    const auto& recovered = *requests.at(0)->cases.at(0);
+    check(bytes.find(R"("MissingResponseCaseIds":["test","copy\"id"])") != string::npos &&
+          bytes.find(R"("ResponseBodyUnavailable":true,"OriginalResponseSummary":"200 OK    1 ms")") != string::npos &&
+          recovered.responseSummary.empty() && recovered.responseBody.raw().empty() &&
+          sameEntries(recovered.responseHeaders, item.responseHeaders) &&
+          recovered.body == item.body && requests.at(1)->url == other.at(1).url &&
+          requests.at(1)->cases.at(0)->id == duplicate.id && requests.at(0)->cases.at(1)->responseBody.raw() == "only raw",
+          "draft JSON preserves requests, readable responses and missing-body metadata without a false HTTP success");
+    check(read(db) == saved && read(json) == seed && item.responseBody.pending() &&
+          other.at(0).cases[1]->responseBody.pending() && item.responseSummary == "200 OK    1 ms",
+          "recovery changes neither the workspace nor its deferred readers");
+
+    WorkspaceStore blocked((tmp.root / "absent" / "data.json").wstring());
+    AppData empty;
+    check(blocked.load(empty) == WorkspaceLoad::Missing, "missing parent fixture is isolated");
+    for (const auto mode : {ConflictCopyMode::Complete, ConflictCopyMode::Drafts}) {
+        const auto failure = blocked.exportConflictCopy(other.data, mode);
+        check(failure.path.empty() && failure.missingResponseIds.empty(),
+              "file creation failure is distinct from a stale response");
+    }
+}
+
 void caseColumnUpdates() {
     Sandbox tmp;
     const auto json = tmp.root / "data.json";
@@ -336,6 +394,94 @@ void lazyResponses() {
     check(fs::file_size(tmp.root / "lazy.db.bak.1")>=10*1024*1024, "lazy rename retains a pre-write backup");
 }
 
+// Pause the worker after it captures its revision and opens SQLite, before
+// its SELECT. Other threads and any retry on the worker run normally.
+struct ReadPause {
+    inline static thread_local ReadPause* waiting = nullptr;
+    std::promise<void> entered, resume;
+    std::future<void> resumed = resume.get_future();
+    bool timedOut = false;
+
+    static int onOpen(sqlite3*, char**, const sqlite3_api_routines*) {
+        auto* pause = waiting;
+        if (!pause) return SQLITE_OK;
+        waiting = nullptr;
+        pause->entered.set_value();
+        pause->timedOut = pause->resumed.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
+        return pause->timedOut ? SQLITE_ERROR : SQLITE_OK;
+    }
+    // SQLite's built-in connection initializer takes a type-erased entry point.
+    using Entry = void (*)();
+    const Entry hook = reinterpret_cast<Entry>(reinterpret_cast<void*>(&onOpen));
+    ReadPause() {
+        if (sqlite3_auto_extension(hook) != SQLITE_OK) throw std::runtime_error("register read pause");
+    }
+    ~ReadPause() { sqlite3_cancel_auto_extension(hook); }
+};
+
+template<class Action>
+bool loadDuring(ResponseBody& copy, Action action) {
+    ReadPause pause;
+    auto entered = pause.entered.get_future();
+    auto loaded = std::async(std::launch::async, [&] {
+        ReadPause::waiting = &pause;
+        const bool success = copy.load();
+        ReadPause::waiting = nullptr;
+        return success;
+    });
+    if (entered.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+        throw std::runtime_error("worker did not open a deferred response");
+    action();
+    pause.resume.set_value();
+    const bool success = loaded.get();
+    if (pause.timedOut) throw std::runtime_error("a paused read blocked the writer");
+    return success;
+}
+
+void concurrentResponses() {
+    Sandbox tmp;
+    const auto json = tmp.root / "concurrent.json";
+    write(json, seed);
+    auto editor = std::make_unique<Client>(json);
+    auto& source = *editor->at(0).cases[0];
+    const SaveSelection selected{false, {}, {source.id}};
+    auto renamed = source.responseBody;
+    check(loadDuring(renamed, [&] {
+        source.name = "renamed while reading";
+        check(editor->save(selected) == WorkspaceSave::Saved, "commit metadata during a deferred read");
+    }) && renamed.raw() == string("raw\0body", 8) && renamed.formatted() == "pretty" &&
+          source.responseBody.pending() && renamed.sameSnapshot(source.responseBody),
+          "in-flight read follows a local metadata advance without pinning the model");
+
+    editor->folder().requests.push_back(cloneRequest(editor->at(0)));
+    auto draft = editor->at(2).cases[0]->responseBody;
+    check(loadDuring(draft, [&] {
+        source.responseBody = ResponseBody("new response");
+        check(editor->save(selected) == WorkspaceSave::Saved, "retire the draft source during a read");
+    }) && draft.raw() == renamed.raw() && draft.formatted() == renamed.formatted(),
+          "in-flight draft read uses the retained snapshot after replacement");
+
+    auto replaced = editor->store.storedResponse("test");
+    check(!loadDuring(replaced, [&] {
+        source.responseBody = ResponseBody("another response");
+        check(editor->save(selected) == WorkspaceSave::Saved, "replace an unshared response during a read");
+    }) && replaced.pending(), "a stale read cannot return a replacement response");
+
+    auto deleted = editor->store.storedResponse("test");
+    check(!loadDuring(deleted, [&] {
+        auto& items = editor->at(0).cases;
+        items.erase(items.begin());
+        check(editor->save({}) == WorkspaceSave::Saved, "delete a case during a read");
+    }) && deleted.pending(), "an unavailable revision stays unavailable after deletion");
+
+    auto survivor = editor->store.storedResponse("same");
+    check(loadDuring(survivor, [&] {
+        AppData reloaded;
+        check(editor->store.load(reloaded) == WorkspaceLoad::Loaded, "reload workspace during a read");
+        editor.reset();
+    }) && survivor.raw() == "only raw", "independent readers outlive the workspace and its session");
+}
+
 void duplicateResponses() {
     Sandbox tmp;
     const auto json = tmp.root / "duplicate.json";
@@ -417,6 +563,116 @@ void largeDuplicate() {
     }
 }
 
+void backupRotation() {
+    Sandbox tmp;
+    const auto json = tmp.root / "rotation.json";
+    const auto db = tmp.root / "rotation.db";
+    const auto first = tmp.root / "rotation.db.bak.1";
+    const auto second = tmp.root / "rotation.db.bak.2";
+    const auto third = tmp.root / "rotation.db.bak.3";
+    const auto noStagingFiles = [&] {
+        for (const auto& entry : fs::directory_iterator(tmp.root)) {
+            const auto& file = entry.path();
+            if (file.extension() == L".tmp" ||
+                (file.filename().wstring().find(L"rotation.db.bak.") == 0 &&
+                 file != first && file != second && file != third)) return false;
+        }
+        return true;
+    };
+    write(json, seed);
+    const SaveSelection selection{false, {"a"}, {}};
+    for (const auto* url : {"one", "two", "three"}) {
+        Client session(json);
+        session.at(0).url = url;
+        check(session.save(selection) == WorkspaceSave::Saved, "seed a distinct session backup");
+    }
+    const auto a = read(first), b = read(second), c = read(third);
+    check(a != b && b != c && a != c && Connection(first).integrityOk() &&
+          Connection(second).integrityOk() && Connection(third).integrityOk(),
+          "rotation starts with three distinct, valid databases");
+
+    // Fail the very last move, after all three old snapshots have shifted.
+    const auto prepared = tmp.root / "rotation.pending";
+    write(prepared, read(db));
+    auto pending = prepared.wstring();
+    winFiles::FileHandle busy(CreateFileW(prepared.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                         nullptr, OPEN_EXISTING, 0, nullptr));
+    {
+        winFiles::BackupRotation rotation;
+        check(busy && !rotation.stage(db.wstring(), pending) && pending == prepared.wstring(),
+              "a blocked final publish keeps the temporary file with its caller");
+    }
+    check(read(first) == a && read(second) == b && read(third) == c && noStagingFiles(),
+          "a blocked final publish reverses every completed move");
+    busy.close();
+    fs::remove(prepared);
+
+    Client editor(json);
+    editor.at(0).url = "four";
+    const auto before = read(db);
+    const auto held = CreateFileW(first.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    check(held != INVALID_HANDLE_VALUE, "lock the newest backup against renaming");
+    const auto blocked = editor.save(selection);
+    CloseHandle(held);
+    check(blocked == WorkspaceSave::BackupFailed && read(db) == before && read(first) == a &&
+          read(second) == b && read(third) == c && noStagingFiles(),
+          "failed rotation restores all three backups and rolls back the main database");
+    check(editor.save(selection) == WorkspaceSave::Saved && Client(json).at(0).url == "four" &&
+          read(first) == before && read(second) == a && read(third) == b && noStagingFiles(),
+          "retry after unlocking publishes exactly one new snapshot");
+
+    fs::remove(second);
+    {
+        // An interrupted rotation must put back the gap as well. A second
+        // writer cannot start rotating the staged files during rollback.
+        write(prepared, read(db));
+        pending = prepared.wstring();
+        winFiles::BackupRotation rotation;
+        check(rotation.stage(db.wstring(), pending) && pending.empty() &&
+              read(second) == before && read(third) == b, "a staged rotation stops at the gap");
+        const auto competing = tmp.root / "competing.pending";
+        write(competing, "other");
+        auto other = competing.wstring();
+        winFiles::BackupRotation concurrent;
+        check(!concurrent.stage(db.wstring(), other) && read(competing) == "other",
+              "a second rotation cannot replace an uncommitted snapshot");
+    }
+    check(read(first) == before && !fs::exists(second) && read(third) == b &&
+          !fs::exists(prepared) && noStagingFiles(), "rollback restores a gap and cleans up the new snapshot");
+    Client next(json);
+    next.at(0).url = "five";
+    const auto latest = read(db);
+    check(next.save(selection) == WorkspaceSave::Saved && read(first) == latest &&
+          read(second) == before && read(third) == b && noStagingFiles(),
+          "rotation fills a gap without displacing an older backup beyond it");
+
+    Client retry(json);
+    retry.at(0).name = "pending rename";
+    const auto original = read(db), old1 = read(first), old2 = read(second), old3 = read(third);
+    {
+        // A shared reader permits BEGIN IMMEDIATE and this small update, but
+        // blocks the exclusive lock needed to commit in DELETE journal mode.
+        Connection reader(db);
+        reader.exec("PRAGMA journal_mode=DELETE; BEGIN; SELECT payload FROM requests WHERE id='a'");
+        check(retry.save(selection) == WorkspaceSave::Failed, "a shared reader blocks the first commit");
+        reader.exec("ROLLBACK");
+    }
+    check(read(db) == original && read(first) == old1 && read(second) == old2 &&
+          read(third) == old3 && noStagingFiles(),
+          "a failed commit leaves the database and all three snapshots unchanged");
+
+    // This session already has its backup, so its edit changes only the main file.
+    next.at(1).url = "independent edit";
+    check(next.save({false, {"b"}, {}}) == WorkspaceSave::Saved, "another session updates a different request");
+    const auto beforeRetry = read(db);
+    check(beforeRetry != original && retry.save(selection) == WorkspaceSave::Saved &&
+          read(first) == beforeRetry && read(second) == old1 && read(third) == old2 && noStagingFiles(),
+          "retry in the same session takes a fresh snapshot including the intervening edit");
+    Client reopened(json);
+    check(reopened.at(0).name == "pending rename" && reopened.at(1).url == "independent edit",
+          "retry preserves both the pending rename and the independent edit");
+}
+
 void walBackup() {
     Sandbox tmp;
     const auto json = tmp.root / "wal.json";
@@ -437,6 +693,50 @@ void walBackup() {
           "live WAL database and online backup pass integrity_check");
     check(Client(tmp.root / "snapshot.json").folder().name == "写入日志",
           "online backup includes the WAL commit but excludes the later edit");
+}
+
+void restoreLargeResponses() {
+    Sandbox tmp;
+    const auto json = tmp.root / "restore.json";
+    const auto db = tmp.root / "restore.db";
+    const auto first = tmp.root / "restore.db.bak.1";
+    const auto second = tmp.root / "restore.db.bak.2";
+    const auto third = tmp.root / "restore.db.bak.3";
+    write(json, seed);
+    constexpr size_t count = 8;
+    const ResponseBody large(string(1024 * 1024, 'r'), string(512 * 1024, 'p'));
+    {
+        Client initial(json);
+        auto& items = initial.at(0).cases;
+        for (size_t i = 0; i < count; ++i) {
+            auto item = std::make_unique<ApiRequestCase>();
+            item->id = "large-" + std::to_string(i);
+            item->responseBody = large;
+            items.push_back(std::move(item));
+        }
+        check(initial.save({true, {}, {}}) == WorkspaceSave::Saved, "seed 12 MiB of backup responses");
+    }
+    // The first save backed up the original two cases. Break a different
+    // column on the last case of each candidate, after one valid row.
+    fs::copy_file(first, second);
+    Connection(first).exec("UPDATE cases SET raw='not a blob' WHERE id='same'");
+    Connection(second).exec("UPDATE cases SET pretty='not a blob' WHERE id='same'");
+    fs::rename(db, third);
+    SqliteWorkspace recovery(json.wstring());
+    AppData data;
+    check(recovery.load(data) == WorkspaceLoad::DatabaseMissing && recovery.restoreBackup() &&
+          winFiles::sameContents(db.wstring(), third.wstring()),
+          "recovery rejects invalid raw and pretty storage classes and publishes the intact large backup");
+    Client restored(json);
+    const auto& items = restored.at(0).cases;
+    check(items.size() == count + 2 && std::all_of(items.begin(), items.end(), [](const auto& item) {
+        return item->responseBody.pending() && !item->responseBody.residentBytes();
+    }), "reopening a restored workspace keeps every response deferred");
+    check(items[0]->responseBody.raw() == string("raw\0body", 8) &&
+          items[1]->responseBody.formatted() == "only raw" &&
+          std::all_of(items.begin() + 2, items.end(), [&](const auto& item) {
+              return item->responseBody == large;
+          }), "restored bodies preserve embedded NUL, empty formatting and both large columns");
 }
 
 void protection() {
@@ -518,11 +818,15 @@ int main() {
     try {
         workspaceDirectories();
         migrationAndSaving();
+        conflictDraftExport();
         caseColumnUpdates();
         lazyResponses();
+        concurrentResponses();
         duplicateResponses();
         largeDuplicate();
+        backupRotation();
         walBackup();
+        restoreLargeResponses();
         protection();
         return 0;
     } catch (const std::exception& error) {

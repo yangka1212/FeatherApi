@@ -2,14 +2,14 @@
 
 import argparse
 import ctypes
-from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
 
 import real_e2e as gui
-from core_e2e import select_tree
+from core_e2e import (IDM_SAVE_CASE, IDOK, IDYES, configure_more_win32, edit_entry,
+                      post, prompt, select_tree, top_level as dialog)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -18,7 +18,8 @@ class Handler(BaseHTTPRequestHandler):
     }}).encode()
 
     def do_GET(self):
-        responses = {"/ok": b'{"message":"featherapi-ok"}', "/openapi.json": self.document}
+        responses = {"/ok": b'{"message":"featherapi-ok"}', "/openapi.json": self.document,
+                     "/tags?tag=a&tag=b": b'{"tags":["a","b"]}'}
         payload = responses.get(self.path, b'{"message":"featherapi-error"}')
         self.send_response(200 if self.path in responses else 404)
         self.send_header("Content-Type", "application/json")
@@ -27,23 +28,55 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def dialog(window, name):
-    handles = []
-    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+def check_case_conflict(exe, path, process, window):
+    # Window A already displays the persisted case. Keep that revision open
+    # while B changes only the URL, leaving both response representations intact.
+    case = gui.find_seeded_request(path)["Cases"][0]
+    draft, committed = case["Url"] + "/draft", case["Url"] + "/committed"
+    configure_more_win32(window)
 
-    @callback
-    def inspect(hwnd, _):
-        pid = wintypes.DWORD()
-        window.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        if pid.value == window.pid and window.user32.IsWindowVisible(hwnd):
-            cls = ctypes.create_unicode_buffer(128)
-            window.user32.GetClassNameW(hwnd, cls, len(cls))
-            if cls.value == name:
-                handles.append(hwnd)
-        return True
+    def choose(title, button):
+        def ready():
+            box = dialog(window, "#32770", title)
+            if box and window.user32.IsWindowEnabled(box) and not window.user32.IsWindowEnabled(window.hwnd):
+                return box
 
-    window.user32.EnumWindows(inspect, 0)
-    return handles[0] if handles else None
+        box = gui.until(title, 10, ready, process)
+        post(window, box, 0x0400 + 102, button)  # TDM_CLICK_BUTTON
+
+    other_process, other = gui.launch(exe, path, 15)
+    try:
+        gui.require_isolated_workspace(other, path)
+        select_tree(other, (0, 0, 0))
+        gui.until("第二个窗口读取同一用例", 5, lambda: other.text(gui.IDC_URL) == case["Url"] and
+                  other.text(gui.IDC_RESPONSE_BODY).splitlines() == case["ResponsePrettyBody"].splitlines(),
+                  other_process)
+        other.set_text(gui.IDC_URL, committed)
+        other.click(gui.IDC_SAVE)
+        gui.require(gui.find_seeded_request(path)["Cases"] == [dict(case, Url=committed)],
+                    "第二个窗口未能单独保存用例 URL")
+
+        window.set_text(gui.IDC_URL, draft)
+        post(window, window.control(gui.IDC_SAVE), gui.BM_CLICK)
+        gui.until("旧窗口报告保存冲突", 10, lambda: window.text(gui.IDC_SAVE) == "保存失败", process)
+        choose("保存冲突", IDYES)  # 另存副本
+        copy = gui.until("完整冲突副本", 10,
+                         lambda: next(path.parent.glob("data.json.conflict-*.json"), None), process)
+        choose("保存冲突", IDOK)
+        gui.until("冲突提示关闭", 5, lambda: window.user32.IsWindowEnabled(window.hwnd), process)
+        exported = json.loads(copy.read_bytes())
+        gui.require("MissingResponseCaseIds" not in exported and
+                    exported["Folders"][0]["Requests"][0]["Cases"] == [dict(case, Url=draft)],
+                    "完整冲突副本未保留用例草稿、响应原文或格式化正文")
+        window.close()
+        choose("FeatherApi", 7)  # IDNO，放弃修改并退出
+        gui.require(process.wait(timeout=10) == 0, "旧窗口退出失败")
+        gui.stop(other_process, other, 10)
+        gui.require(gui.find_seeded_request(path)["Cases"] == [dict(case, Url=committed)],
+                    "导出冲突副本后覆盖了另一个窗口的用例")
+        gui.report("PASS 双窗口冲突时完整副本保留用例草稿和两种响应正文，SQLite 保留另一窗口的修改")
+    finally:
+        gui.force_stop(other_process)
 
 
 def check_independent_save(exe):
@@ -96,9 +129,64 @@ def check_independent_save(exe):
         try:
             gui.require_isolated_workspace(window, path)
             check_disk(first_edit, second_edit, case_edit)
-            gui.stop(process, window, 10)
+            # Switch away immediately so a late case read cannot fill the
+            # second request's editor. Reopening must still load the case.
+            select_tree(window, (0, 0, 0))
+            select_tree(window, (0, 1))
+            gui.require(window.text(gui.IDC_URL) == second_edit and not window.text(gui.IDC_RESPONSE_BODY),
+                        "切换接口后仍显示旧用例的响应")
+            select_tree(window, (0, 0, 0))
+            gui.require(window.text(gui.IDC_URL) == case_edit, "重启后未打开已保存的用例")
+            gui.until("SQLite 用例的格式化响应正文", 5,
+                      lambda: window.text(gui.IDC_RESPONSE_BODY).splitlines() == pretty.splitlines(), process)
+            gui.check_response_find(window, process, "测试")
+            gui.report("PASS 重启并切换标签后可读取 SQLite 用例响应并查找中文")
+            check_case_conflict(exe, path, process, window)
             gui.require(path.read_bytes() == original, "修改 SQLite 时意外覆盖旧 JSON")
             gui.report("PASS 两个接口和独立用例可分别保存，其他草稿及响应保留，重开后旧 JSON 未变")
+        finally:
+            gui.force_stop(process)
+
+
+def check_query_cases(exe, origin):
+    def params(item):
+        return [(row["Key"], row["Value"], row["Description"]) for row in item["QueryParams"]]
+
+    with gui.isolated_workspace() as folder:
+        path = folder / "data.json"
+        gui.seed_data(path)
+        process, window = gui.launch(exe, path, 15)
+        try:
+            configure_more_win32(window)
+            gui.require_isolated_workspace(window, path)
+            sent = origin + "/tags?tag=a&tag=b"
+            window.set_text(gui.IDC_URL, sent)
+            window.click(gui.IDC_SEND)
+            response = gui.wait_http(window, process, 200, '"tags":["a","b"]', 15)
+            expected = [("tag", "a", "标签甲"), ("tag", "b", "标签乙")]
+            for row, (_, _, note) in enumerate(expected):
+                edit_entry(window, process, row, 4, note, 5)
+            prompt(window, process, IDM_SAVE_CASE, "仅修改说明", "保存用例", 5)
+            cases = gui.find_seeded_request(path)["Cases"]
+            gui.require(len(cases) == 1 and gui.persisted_url(cases[0]) == sent and
+                        params(cases[0]) == expected and cases[0]["ResponseSummary"].startswith("200 ") and
+                        json.loads(cases[0]["ResponseRawBody"]) == json.loads(response),
+                        "仅修改参数说明后，用例未同时保留新说明和本次响应")
+
+            reordered = origin + "/tags?tag=b&tag=a"
+            window.set_text(gui.IDC_URL, reordered)
+            prompt(window, process, IDM_SAVE_CASE, "同名参数换序", "保存用例", 5)
+            window.click(gui.IDC_SAVE)
+            request = gui.find_seeded_request(path)
+            saved = request["Cases"]
+            gui.require(len(saved) == 2 and saved[0] == cases[0] and
+                        all(gui.persisted_url(item) == reordered and params(item) == expected[::-1]
+                            for item in (request, saved[1])), "同名参数换序后，说明未跟随原值或旧用例被修改")
+            gui.require(not any(saved[1][key] for key in
+                                ("ResponseSummary", "ResponseHeaders", "ResponseRawBody", "ResponsePrettyBody")),
+                        "同名参数换序后，新用例错误沿用了上次响应")
+            gui.stop(process, window, 10)
+            gui.report("PASS 仅改参数说明时保留响应，同名参数换序后说明随值移动且不保存旧响应")
         finally:
             gui.force_stop(process)
 
@@ -156,6 +244,7 @@ def main():
                 error_url=origin + "/missing", error_status=404, error_body_fragment="featherapi-error",
                 startup_timeout=15, request_timeout=15, shutdown_timeout=10))
             check_independent_save(exe)
+            check_query_cases(exe, origin)
             check_import(exe, origin)
         finally:
             server.shutdown()

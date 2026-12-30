@@ -69,6 +69,46 @@ void individualSaves() {
           "a second save all needs no writes");
 }
 
+void requestBodySnapshots() {
+    AppData data;
+    auto& request = add(add(data.folders, "root").requests, "request");
+    auto& item = add(request.cases, "case");
+    request.bodyType = item.bodyType = "Raw";
+    auto saved = WorkspaceContent::from(data);
+    const SaveSelection all{true, {}, {}};
+    constexpr size_t length = 2 * 1024 * 1024;
+    request.body = std::string(length, 'x');
+    item.body = request.body;
+    const RequestSnapshot sent{request.method, request.url, request.query, request.headers,
+                               request.bodyType, request.body, request.formFields};
+
+    // Mirror how the writer captures the selected rows before the next edit.
+    ApiRequest submitted;
+    submitted.id = request.id;
+    RequestContent::from(request).apply(submitted);
+    auto submittedCase = item;
+    auto delta = planSave(data, saved, all);
+    check(delta.requests.size() == 1 && delta.cases.size() == 1 &&
+          sent.body.sameSnapshot(request.body) && submitted.body.sameSnapshot(sent.body) &&
+          submittedCase.body.sameSnapshot(sent.body),
+          "sending and queuing a request and case share a single large body");
+    delta.requests.front() = &submitted;
+    delta.cases.front().row = &submittedCase;
+    request.body = "new draft";
+    item.body.clear();
+    acceptSave(saved, delta);
+    check(saved.requests.at(request.id).body.sameSnapshot(sent.body) &&
+          saved.cases.at(item.id).request.body.sameSnapshot(sent.body) &&
+          sent.body.size() == length && sent.body.text().back() == 'x' &&
+          request.body == "new draft" && item.body.empty() && !saved.matches(data),
+          "later edits leave the HTTP and committed request snapshots unchanged");
+
+    request.body = std::string(length, 'x');
+    item.body = request.body;
+    check(!request.body.sameSnapshot(sent.body) && saved.matches(data) && planSave(data, saved, all).empty(),
+          "independently restored text compares by value without a redundant save");
+}
+
 void changedCaseFields() {
     AppData data;
     auto& folder = add(data.folders, "root");
@@ -166,6 +206,44 @@ void newParentsAndClones() {
     check(saved == WorkspaceContent::from(data), "incremental insertions preserve the complete ordering");
 }
 
+void pendingSubmissions() {
+    AppData data;
+    auto& folder = add(data.folders, "root");
+    auto& first = add(folder.requests, "first");
+    auto& second = add(folder.requests, "second");
+    auto& item = add(first.cases, "example");
+    const auto saved = WorkspaceContent::from(data);
+    first.url = "submitted";
+    item.body = "submitted case";
+    item.responseBody = ResponseBody("submitted response");
+    add(folder.requests, "new");
+    const SaveSelection all{true, {}, {}};
+    const auto submitted = prepareSave(data, saved, all);
+    check(prepareSave(data, saved, all, {&submitted}).empty(),
+          "repeated save skips submitted requests, cases and newly inserted catalog rows");
+
+    // The writer owns the old rows and need not have compared its responses yet.
+    auto before = std::make_unique<ApiRequest>();
+    before->id = first.id;
+    RequestContent::from(first).apply(*before);
+    auto earlier = item;
+    auto pending = submitted;
+    pending.delta.requests.front() = before.get();
+    pending.candidates.front().row = &earlier;
+    first.url.clear();
+    item.body.clear();
+    second.body = "unselected";
+    auto next = prepareSave(data, saved, {false, {first.id}, {item.id}}, {&pending});
+    next.compareResponses();
+    check(!next.delta.catalog && next.delta.requests.size() == 1 && next.delta.requests.front() == &first &&
+          next.delta.cases.size() == 1 && next.delta.cases.front().payload && !next.delta.cases.front().raw &&
+          !next.delta.cases.front().pretty, "reverting to disk values queues a real edit after a pending write");
+    const auto last = prepareSave(data, saved, all, {&pending, &next});
+    check(!last.delta.catalog && last.candidates.empty() && last.delta.requests.size() == 1 &&
+          last.delta.requests.front() == &second && saved.requests.at(first.id).url.empty() &&
+          !saved.requests.count("new"), "later saves see the latest submitted values without altering the baseline");
+}
+
 void structuralSaves() {
     AppData data;
     auto& root = add(data.folders, "case");
@@ -203,9 +281,11 @@ void structuralSaves() {
 int main() {
     try {
         individualSaves();
+        requestBodySnapshots();
         changedCaseFields();
         deferredComparison();
         newParentsAndClones();
+        pendingSubmissions();
         structuralSaves();
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << '\n';

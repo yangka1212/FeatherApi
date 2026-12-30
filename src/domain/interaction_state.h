@@ -18,15 +18,25 @@ inline bool sameEntries(const std::vector<KeyValueEntry>& a, const std::vector<K
 
 // A copyable editing baseline. IDs and child cases are deliberately not edited.
 struct RequestContent {
-    std::string name, method, url, bodyType, body;
+    std::string name, method, url, bodyType;
+    RequestBody body;
     std::vector<KeyValueEntry> query, headers, formFields;
+    // Copy directly into a draft or save row. A temporary baseline would
+    // duplicate all three lists before copying them to the destination.
+    template<class Source, class Target> static void copyFields(const Source& source, Target& target) {
+        target.name=source.name;
+        target.method=source.method;
+        target.url=source.url;
+        target.bodyType=source.bodyType;
+        target.body=source.body;
+        target.query=source.query;
+        target.headers=source.headers;
+        target.formFields=source.formFields;
+    }
     template<class T> static RequestContent from(const T& r) {
         return {r.name,r.method,r.url,r.bodyType,r.body,r.query,r.headers,r.formFields};
     }
-    template<class T> void apply(T& r) const {
-        r.name=name;r.method=method;r.url=url;r.bodyType=bodyType;r.body=body;
-        r.query=query;r.headers=headers;r.formFields=formFields;
-    }
+    template<class T> void apply(T& r) const { copyFields(*this,r); }
     template<class T> bool matches(const T& r) const {
         return std::tie(name,method,url,bodyType,body)==std::tie(r.name,r.method,r.url,r.bodyType,r.body) &&
             sameEntries(query,r.query)&&sameEntries(headers,r.headers)&&sameEntries(formFields,r.formFields);

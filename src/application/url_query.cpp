@@ -2,6 +2,8 @@
 #include "platform/encoding.h"
 #include <algorithm>
 #include <functional>
+#include <map>
+#include <string_view>
 
 using std::string;
 
@@ -77,20 +79,50 @@ void normalizeWorkspaceUrlQueries(AppData& data) {
     for (auto& folder : data.folders) normalizeFolder(*folder);
 }
 
-// Validate the whole key sequence before changing any value. The fallback
-// below uses the original values to disambiguate reordered duplicate keys.
+// A single value edit cannot swap two rows. Keep its position even if the
+// new value duplicates another row, and avoid indexing on every keystroke.
 static bool updateValuesOnly(std::vector<KeyValueEntry>& rows, std::vector<KeyValueEntry>& parsed) {
-    size_t next = 0;
-    for (const auto& row : rows) {
+    size_t next = 0, changed = 0;
+    KeyValueEntry* edited = nullptr;
+    for (auto& row : rows) {
         if (!row.enabled) continue;
         if (next == parsed.size() || row.key != parsed[next].key) return false;
+        if (row.value != parsed[next].value) {
+            if (edited) return false;
+            edited = &row;
+            changed = next;
+        }
         ++next;
     }
     if (next != parsed.size()) return false;
-    next = 0;
-    for (auto& row : rows)
-        if (row.enabled) row.value = std::move(parsed[next++].value);
+    if (edited) edited->value = std::move(parsed[changed].value);
     return true;
+}
+
+static void matchQueryMetadata(std::vector<KeyValueEntry>& rows, std::vector<KeyValueEntry>& parsed) {
+    // Reserve every exact match before assigning any edited value. A multimap
+    // retains insertion order among equal keys, including identical pairs.
+    using Key = std::pair<std::string_view, std::string_view>;
+    std::vector<bool> used(rows.size()), matched(parsed.size());
+    for (bool exact : {true, false}) {
+        const auto key = [exact](const KeyValueEntry& row) -> Key {
+            return {row.key, exact ? std::string_view(row.value) : std::string_view{}};
+        };
+        std::multimap<Key, size_t> available;
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (rows[i].enabled && !used[i]) available.emplace(key(rows[i]), i);
+        for (size_t i = 0; i < parsed.size() && !available.empty(); ++i) {
+            if (matched[i]) continue;
+            const auto [first, last] = available.equal_range(key(parsed[i]));
+            if (first == last) continue;
+            auto& source = rows[first->second];
+            parsed[i].type = std::move(source.type);
+            parsed[i].description = std::move(source.description);
+            used[first->second] = matched[i] = true;
+            available.erase(first);
+        }
+        if (available.empty()) return;
+    }
 }
 
 void updateRequestUrl(ApiRequest& request, string address) {
@@ -107,40 +139,14 @@ void updateRequestUrl(ApiRequest& request, string address) {
     } else if (updateValuesOnly(request.query, parsed.entries)) {
         request.url = std::move(parsed.address);
     } else {
-        // Disabled rows are absent from the URL, so retain them and carry
-        // metadata across edits to visible rows with the same key.
-        std::vector<KeyValueEntry> oldEnabled;
-        for (const auto& entry : request.query)
-            if (entry.enabled) oldEnabled.push_back(entry);
-        std::vector<bool> used(oldEnabled.size(), false);
-        for (size_t row = 0; row < parsed.entries.size(); ++row) {
-            auto& entry = parsed.entries[row];
-            size_t match = oldEnabled.size();
-            if (row < oldEnabled.size() && !used[row] && oldEnabled[row].key == entry.key) match = row;
-            if (match == oldEnabled.size())
-                for (size_t i = 0; i < oldEnabled.size(); ++i)
-                    if (!used[i] && oldEnabled[i].key == entry.key && oldEnabled[i].value == entry.value) {
-                        match = i;
-                        break;
-                    }
-            if (match == oldEnabled.size())
-                for (size_t i = 0; i < oldEnabled.size(); ++i)
-                    if (!used[i] && oldEnabled[i].key == entry.key) {
-                        match = i;
-                        break;
-                    }
-            if (match < oldEnabled.size()) {
-                used[match] = true;
-                entry.type = oldEnabled[match].type;
-                entry.description = oldEnabled[match].description;
-            }
-        }
+        matchQueryMetadata(request.query, parsed.entries);
+        // Disabled rows are absent from the URL. Preserve their table slots.
         std::vector<KeyValueEntry> merged;
         merged.reserve(request.query.size() + parsed.entries.size());
         size_t next = 0;
-        for (const auto& old : request.query) {
+        for (auto& old : request.query) {
             if (!old.enabled)
-                merged.push_back(old);
+                merged.push_back(std::move(old));
             else if (next < parsed.entries.size())
                 merged.push_back(std::move(parsed.entries[next++]));
         }

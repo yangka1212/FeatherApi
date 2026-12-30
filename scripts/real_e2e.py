@@ -30,12 +30,9 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 
-DEFAULT_URL = "https://api.github.com/repos/yangka1212/FeatherApi"
-DEFAULT_FRAGMENT = '"full_name":"yangka1212/FeatherApi"'
-DEFAULT_ERROR_URL = (
-    "https://api.github.com/repos/yangka1212/FeatherApi/"
-    "featherapi-e2e-missing-resource"
-)
+DEFAULT_URL = "https://httpbin.org/get"
+DEFAULT_FRAGMENT = f'"url":"{DEFAULT_URL}"'
+DEFAULT_ERROR_URL = "https://httpbin.org/featherapi-missing"
 SEED_URL = "https://example.invalid/featherapi-e2e-seed"
 FOLDER_ID = "featherapi-real-e2e-folder"
 REQUEST_ID = "featherapi-real-e2e-request"
@@ -59,6 +56,7 @@ IDC_RESPONSE_FIND_EDIT = 124
 IDC_RESPONSE_FIND_CLOSE = 127
 IDC_RESPONSE_FIND = 134
 IDC_FIND_STATUS = 135
+IDC_EMPTY_NEW_REQUEST = 137
 
 
 class E2EFailure(RuntimeError):
@@ -251,6 +249,8 @@ class Win32Window:
         u.IsWindow.restype = wintypes.BOOL
         u.IsWindowVisible.argtypes = [wintypes.HWND]
         u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsWindowEnabled.argtypes = [wintypes.HWND]
+        u.IsWindowEnabled.restype = wintypes.BOOL
         u.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
                                           wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
                                           ctypes.POINTER(ctypes.c_size_t)]
@@ -377,8 +377,11 @@ def launch(exe: Path, data_path: Path, startup_timeout: float) -> tuple[subproce
     process = subprocess.Popen([str(exe)], cwd=str(exe.parent), env=env)
     window = Win32Window(process.pid)
     try:
-        until("可见的 FeatherApi 主窗口", startup_timeout,
-              lambda: window.locate() and window.user32.IsWindowVisible(window.hwnd), process)
+        # The main window can appear before SQLite has loaded. The empty-state
+        # button is enabled after startup, including for empty or damaged data.
+        until("FeatherApi 主窗口完成工作区读取", startup_timeout,
+              lambda: window.locate() and window.user32.IsWindowVisible(window.hwnd)
+              and window.user32.IsWindowEnabled(window.control(IDC_EMPTY_NEW_REQUEST)), process)
         return process, window
     except BaseException:
         force_stop(process)
@@ -393,15 +396,11 @@ def require_isolated_workspace(window: Win32Window, data_path: Path) -> None:
             f" UI URL={actual!r}, 隔离数据 URL={expected!r}")
 
 
-def check_response_find(window: Win32Window, body: str) -> None:
-    terms = re.findall(r"[A-Za-z_][A-Za-z0-9_/-]{4,}", body)
-    require(bool(terms), "真实响应没有可用于查找功能验证的单词")
-    term = terms[0]
+def check_response_find(window: Win32Window, process: subprocess.Popen, term: str) -> None:
     window.click(IDC_RESPONSE_FIND)
     window.set_text(IDC_RESPONSE_FIND_EDIT, term)
-    status = window.text(IDC_FIND_STATUS)
-    require(re.match(r"^\d+ / \d+$", status) is not None,
-            f"响应查找没有定位真实正文中的 {term!r}: {status!r}")
+    until(f"响应查找定位 {term!r}", 5,
+          lambda: re.fullmatch(r"[1-9]\d* / [1-9]\d*", window.text(IDC_FIND_STATUS)), process)
     window.click(IDC_RESPONSE_FIND_CLOSE)
 
 
@@ -477,7 +476,9 @@ def run(args: argparse.Namespace) -> None:
             good_body = wait_http(window, process, args.expected_status,
                                   args.expected_body_fragment, args.request_timeout)
             report(f"PASS HTTP {args.expected_status}，GUI 显示预期正文")
-            check_response_find(window, good_body)
+            term = re.search(r"[A-Za-z_][A-Za-z0-9_/-]{4,}", good_body)
+            require(bool(term), "真实响应没有可用于查找功能验证的单词")
+            check_response_find(window, process, term.group())
             report("PASS GUI 在真实响应正文中查找并定位文字")
 
             previous_summary = window.text(IDC_SUMMARY)
@@ -579,7 +580,7 @@ def main() -> int:
     parser.add_argument("--skip-error", action="store_true", help="跳过真实非 2xx 请求")
     parser.add_argument("--error-status", type=int, default=404,
                         help="错误请求期望状态码，默认 404")
-    parser.add_argument("--error-body-fragment", default='"message":"Not Found"',
+    parser.add_argument("--error-body-fragment", default="Not Found",
                         help="错误请求响应正文必须包含的片段")
     parser.add_argument("--startup-timeout", type=float, default=15,
                         help="窗口启动超时秒数")

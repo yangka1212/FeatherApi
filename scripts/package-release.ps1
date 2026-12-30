@@ -1,13 +1,20 @@
 [CmdletBinding()]
 param(
-    [string]$ExePath = (Join-Path $PSScriptRoot '../build/release/FeatherApi.exe'),
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../build/packages'),
+    [string]$ExePath,
+    [string]$OutputDirectory,
     [string]$ReleaseTag,
     [switch]$RequireSignature
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
+# Windows PowerShell can bind default arguments before PSScriptRoot is set.
+if (-not $PSBoundParameters.ContainsKey('ExePath')) {
+    $ExePath = Join-Path $projectRoot 'build/release/FeatherApi.exe'
+}
+if (-not $PSBoundParameters.ContainsKey('OutputDirectory')) {
+    $OutputDirectory = Join-Path $projectRoot 'build/packages'
+}
 $sourceExe = Get-Item -LiteralPath $ExePath
 $metadata = $sourceExe.VersionInfo
 if ($metadata.ProductName -ne 'FeatherApi' -or

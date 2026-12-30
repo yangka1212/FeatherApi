@@ -36,19 +36,44 @@ bool setResponseTimeout(HINTERNET request, DWORD timeout) {
         || unsupportedOption(GetLastError());
 }
 
-string trimAscii(string value) {
-    while(!value.empty()&&std::isspace((unsigned char)value.front()))value.erase(value.begin());
-    while(!value.empty()&&std::isspace((unsigned char)value.back()))value.pop_back();return value;
+string trimAscii(std::string_view value) {
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.remove_prefix(1);
+    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.remove_suffix(1);
+    return string(value);
 }
-string urlEncode(const string& value) {
-    static const char hex[]="0123456789ABCDEF"; string result;
-    for(unsigned char c:value) {
-        if(std::isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~')result+=(char)c;
-        else { result+='%';result+=hex[c>>4];result+=hex[c&15]; }
+
+enum class FieldEncoding { Query, Form };
+
+void appendEncoded(string& out, std::string_view value, FieldEncoding encoding) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : value) {
+        if (c == ' ' && encoding == FieldEncoding::Form) out += '+';
+        else if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += static_cast<char>(c);
+        else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
     }
-    return result;
 }
-string formEncode(const string& value){string result=urlEncode(value);size_t position=0;while((position=result.find("%20",position))!=string::npos){result.replace(position,3,"+");++position;}return result;}
+
+void appendFields(string& out, const std::vector<KeyValueEntry>& fields, FieldEncoding encoding) {
+    char separator = 0;
+    if (encoding == FieldEncoding::Query) {
+        if (out.find('?') == string::npos) separator = '?';
+        else if (out.back() != '?' && out.back() != '&') separator = '&';
+    }
+    for (const auto& entry : fields) {
+        if (!entry.enabled) continue;
+        const auto key = trimAscii(entry.key);
+        if (key.empty()) continue;
+        if (separator) out += separator;
+        appendEncoded(out, key, encoding);
+        out += '=';
+        appendEncoded(out, entry.value, encoding);
+        separator = '&';
+    }
+}
 
 wstring errorText(DWORD code) {
     wchar_t* message=nullptr;
@@ -178,17 +203,55 @@ HttpTimeouts HttpTimeouts::fromEnvironment() {
 }
 
 string buildRequestUrl(const RequestSnapshot& input) {
-    string result=trimAscii(input.url),fragment;auto fragmentAt=result.find('#');if(fragmentAt!=string::npos){fragment=result.substr(fragmentAt);result.resize(fragmentAt);}
-    for(const auto& entry:input.query)if(entry.enabled&&!trimAscii(entry.key).empty()){
-        if(result.find('?')==string::npos)result+='?';else if(!result.empty()&&result.back()!='?'&&result.back()!='&')result+='&';
-        result+=urlEncode(trimAscii(entry.key))+"="+urlEncode(entry.value);
-    }return result+fragment;
+    string result = trimAscii(input.url);
+    if (input.query.empty()) return result;
+    string fragment;
+    if (const auto pos = result.find('#'); pos != string::npos) {
+        fragment = result.substr(pos);
+        result.resize(pos);
+    }
+    appendFields(result, input.query, FieldEncoding::Query);
+    result += fragment;
+    return result;
 }
+
 string buildFormBody(const std::vector<KeyValueEntry>& fields) {
-    string body;for(const auto& entry:fields)if(entry.enabled&&!trimAscii(entry.key).empty()){if(!body.empty())body+='&';body+=formEncode(trimAscii(entry.key))+"="+formEncode(entry.value);}return body;
+    string body;
+    appendFields(body, fields, FieldEncoding::Form);
+    return body;
 }
 
 namespace {
+struct HttpTarget {
+    wstring host, object;
+    INTERNET_PORT port = 0;
+    bool secure = false;
+};
+
+bool parseHttpUrl(const RequestSnapshot& input, HttpTarget* target) {
+    auto address = buildRequestUrl(input);
+    if (const auto fragment = address.find('#'); fragment != string::npos) address.resize(fragment);
+    if (address.empty() || address.find('\0') != string::npos) return false;
+
+    // Borrow spans in the input, so long paths and percent-encoded queries have
+    // the same parsing rules in the editor and the worker, without fixed buffers.
+    const auto url = toWide(address);
+    URL_COMPONENTSW parts{};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwHostNameLength = parts.dwUrlPathLength = parts.dwExtraInfoLength = DWORD(-1);
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || !parts.dwHostNameLength ||
+        (parts.nScheme != INTERNET_SCHEME_HTTP && parts.nScheme != INTERNET_SCHEME_HTTPS)) return false;
+    if (target) {
+        target->host.assign(parts.lpszHostName, parts.dwHostNameLength);
+        target->port = parts.nPort;
+        target->secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
+        if (parts.dwUrlPathLength) target->object.assign(parts.lpszUrlPath, parts.dwUrlPathLength);
+        else target->object = L"/";
+        if (parts.dwExtraInfoLength) target->object.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+    }
+    return true;
+}
+
 constexpr DWORD fileLimit = 100 * 1024 * 1024;
 constexpr DWORD uploadChunkSize = 64 * 1024;
 
@@ -347,6 +410,10 @@ bool buildMultipartFormBody(const std::vector<KeyValueEntry>& fields, const stri
     return false;
 }
 
+bool isValidHttpUrl(const RequestSnapshot& request) {
+    return parseHttpUrl(request, nullptr);
+}
+
 HttpResult executeHttp(const RequestSnapshot& input, std::atomic<bool>& cancel,
                        std::atomic<HINTERNET>* activeRequest, ResponseMode mode, HttpTimeouts timeouts) {
     HttpResult result;
@@ -357,24 +424,17 @@ HttpResult executeHttp(const RequestSnapshot& input, std::atomic<bool>& cancel,
         if (mode == ResponseMode::Full) result.prettyBody = result.rawBody;
     };
     if(cancel.load()){result.cancelled=true;setFailureBody(L"请求已取消。");return result;}
-    string rawUrl=buildRequestUrl(input);
-    wstring url=toWide(rawUrl);
-    URL_COMPONENTSW parts{};parts.dwStructSize=sizeof(parts);
-    wchar_t host[1024]{},path[8192]{},extra[8192]{};
-    parts.lpszHostName=host;parts.dwHostNameLength=1023;
-    parts.lpszUrlPath=path;parts.dwUrlPathLength=8191;
-    parts.lpszExtraInfo=extra;parts.dwExtraInfoLength=8191;
-    if(!WinHttpCrackUrl(url.c_str(),0,0,&parts)||(parts.nScheme!=INTERNET_SCHEME_HTTP&&parts.nScheme!=INTERNET_SCHEME_HTTPS)) {
-        result.errorCode=ERROR_WINHTTP_INVALID_URL;setFailureBody(L"请求地址无效，请输入以 http:// 或 https:// 开头的完整地址。");return result;
+    HttpTarget target;
+    if (!parseHttpUrl(input, &target)) {
+        result.errorCode = ERROR_WINHTTP_INVALID_URL;
+        setFailureBody(normalizedHttpError(result.errorCode));
+        return result;
     }
-    wstring object=path[0]?path:L"/";wstring suffix=extra;
-    auto fragmentAt=suffix.find(L'#');if(fragmentAt!=wstring::npos)suffix.resize(fragmentAt);
-    object+=suffix;
     const bool multipart = input.bodyType == "Multipart Form Data";
     MultipartUpload upload;
     string formBody, boundary;
     wstring uploadError;
-    std::string_view body = input.body;
+    std::string_view body = input.body.text();
     if (input.bodyType == "Form URL Encoded") {
         formBody = buildFormBody(input.formFields);
         body = formBody;
@@ -421,9 +481,10 @@ HttpResult executeHttp(const RequestSnapshot& input, std::atomic<bool>& cancel,
     // A WinHTTP session owns its automatic cookie cache. Keep it local to this
     // request and its redirects instead of sharing cookies between tabs.
     HINTERNET session=openSession();
-    HINTERNET connection=session?WinHttpConnect(session,host,parts.nPort,0):nullptr;
-    HINTERNET request=connection?WinHttpOpenRequest(connection,toWide(input.method).c_str(),object.c_str(),nullptr,
-        WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,parts.nScheme==INTERNET_SCHEME_HTTPS?WINHTTP_FLAG_SECURE:0):nullptr;
+    HINTERNET connection = session ? WinHttpConnect(session, target.host.c_str(), target.port, 0) : nullptr;
+    HINTERNET request = connection ? WinHttpOpenRequest(connection, toWide(input.method).c_str(),
+        target.object.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+        target.secure ? WINHTTP_FLAG_SECURE : 0) : nullptr;
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     DWORD headerTimeout = static_cast<DWORD>(timeouts.receiveMs);
     DWORD code = ERROR_SUCCESS;

@@ -23,6 +23,7 @@ HttpResult executeHttp(const RequestSnapshot& request, std::atomic<bool>& cancel
                        std::atomic<HINTERNET>* activeRequest = nullptr,
                        ResponseMode mode = ResponseMode::Full, HttpTimeouts timeouts = {});
 std::string buildRequestUrl(const RequestSnapshot& request);
+bool isValidHttpUrl(const RequestSnapshot& request);
 std::string buildFormBody(const std::vector<KeyValueEntry>& fields);
 bool buildMultipartFormBody(const std::vector<KeyValueEntry>& fields, const std::string& boundary,
                             std::string& body, std::wstring& error);

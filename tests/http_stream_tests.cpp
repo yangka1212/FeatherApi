@@ -141,7 +141,7 @@ struct Loopback {
             }
             closesocket(client);
         });
-        request.url = url;
+        if (request.url.empty()) request.url = url;
         HttpTimeouts limits;
         if (action == Action::Delay) limits.receiveMs = 120;
         auto result = executeHttp(request, cancel, &active, mode, limits);
@@ -149,6 +149,50 @@ struct Loopback {
         return result;
     }
 };
+
+void checkRequestEncoding(Loopback& server) {
+    RequestSnapshot request;
+    request.method = "GET";
+    request.bodyType = "None";
+    request.url = server.url + "?existing=1#local";
+    string value, encoded;
+    for (int i = 0; i < 1000; ++i) {
+        value += "中";
+        encoded += "%E4%B8%AD";
+    }
+    request.query = {{true, "q", value}, {true, " x y ", " +#"}};
+    const auto query = server.run(request);
+    check(isValidHttpUrl(request) && query.transportSuccess &&
+          server.received.headers.find("GET /test?existing=1&q=" + encoded + "&x%20y=%20%2B%23 HTTP/1.1\r\n") == 0,
+          "long UTF-8 queries survive validation and transmission without the local fragment");
+
+    const string path(9000, 'p');
+    request.query.clear();
+    request.url = server.url + "/" + path + "#local";
+    const auto longPath = server.run(request);
+    check(isValidHttpUrl(request) && longPath.transportSuccess &&
+          server.received.headers.find("GET /test/" + path + " HTTP/1.1\r\n") == 0,
+          "the full path reaches the server beyond the former 8K buffer");
+    request.url = "ftp://127.0.0.1/file";
+    check(!isValidHttpUrl(request), "the shared preflight rejects unsupported URL schemes");
+
+    request.method = "POST";
+    request.url = server.url;
+    request.bodyType = "Raw";
+    request.body = string(128 * 1024, 'x') + string("\0tail", 5);
+    const auto submitted = request;
+    request.body = "edited";
+    const auto raw = server.run(submitted);
+    check(raw.transportSuccess && server.received.body == submitted.body.text() &&
+          server.received.body.size() == 128 * 1024 + 5 && server.received.body.back() == 'l',
+          "raw HTTP preserves all submitted bytes including NUL after the draft is replaced");
+    request.bodyType = "Form URL Encoded";
+    request.formFields = {{false, "ignored", "field"}, {true, "  ", "ignored"},
+                          {true, " a b ", string(80000, ' ')}, {true, "x+y", "%20 +&中"}};
+    const auto form = server.run(request);
+    check(form.transportSuccess && server.received.body == "a+b=" + string(80000, '+') +
+          "&x%2By=%2520+%2B%26%E4%B8%AD", "dense form spaces, plus signs and UTF-8 are encoded exactly once");
+}
 
 void checkUploads(Loopback& server) {
     TempFile file, empty;
@@ -283,6 +327,7 @@ int main() {
         Loopback server;
         check(!server.url.empty(), "isolated loopback service starts");
         if (!server.url.empty()) {
+            checkRequestEncoding(server);
             checkUploads(server);
             checkResponses(server);
             checkResponseLimit(server);
