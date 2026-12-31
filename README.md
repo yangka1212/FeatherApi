@@ -6,22 +6,15 @@
 </h1>
 
 <p align="center">
-  <strong>Windows 原生 HTTP 调试工具 · 单文件 1.32 MiB</strong><br>
-  免安装，免登录。把请求和响应一起存成用例。
+  <strong>Windows 原生 HTTP 调试工具</strong><br>
+  <strong>单文件 1.32 MiB</strong> &nbsp;·&nbsp; 免安装 &nbsp;·&nbsp; 免登录
 </p>
 
 <p align="center">
   <a href="https://github.com/yangka1212/FeatherApi/releases/latest"><img src="docs/images/download-windows.svg" alt="下载最新版 FeatherApi · Windows x64"></a>
 </p>
 
-<p align="center">
-  <a href="#featherapi-vs-postman">对比 Postman</a> &nbsp;·&nbsp;
-  <a href="docs/interaction.md">使用指南</a> &nbsp;·&nbsp;
-  <a href="https://github.com/yangka1212/FeatherApi/releases">版本记录</a> &nbsp;·&nbsp;
-  <a href="https://github.com/yangka1212/FeatherApi/issues">反馈问题</a>
-</p>
-
-![FeatherApi 订单查询示例，同一接口下保存了已支付和订单不存在两个用例，右侧显示请求参数与 JSON 响应](docs/images/featherapi-overview.png)
+![FeatherApi 创建订单示例，展示 POST 请求的 JSON 正文和 201 Created 响应](docs/images/featherapi-create-order-zh.png)
 
 ## FeatherApi vs Postman
 
@@ -36,7 +29,7 @@
 
 ## 一个接口，两个用例
 
-截图里的「查询订单」存了两个用例。下次排查订单为何查不到，点开 `404 · 订单不存在` 就能看到当时的参数和响应。
+[「查询订单」示例](docs/images/featherapi-overview.png)里存了两个用例。下次排查订单为何查不到，点开 `404 · 订单不存在` 就能看到当时的参数和响应。
 
 1. **发送请求。** 运行 `FeatherApi.exe`，新建 `GET` 接口。按 <kbd>Ctrl</kbd> + <kbd>L</kbd> 定位到地址栏，填入自己的接口地址，按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 发送。
 2. **保留成功响应。** 示例中 `id=1042` 返回已支付订单。打开「保存」旁的下拉菜单，选择「另存为用例」，命名为 `200 · 已支付`。

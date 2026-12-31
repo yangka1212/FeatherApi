@@ -6,22 +6,15 @@
 </h1>
 
 <p align="center">
-  <strong>A 1.32 MiB native HTTP client for Windows</strong><br>
-  No installer or account required. Save a request with its response and replay it later.
+  <strong>A native HTTP client for Windows</strong><br>
+  <strong>Single 1.32 MiB EXE</strong> &nbsp;·&nbsp; No installer &nbsp;·&nbsp; No sign-in
 </p>
 
 <p align="center">
   <a href="https://github.com/yangka1212/FeatherApi/releases/latest"><img src="docs/images/download-windows.svg" alt="Download the latest FeatherApi release for Windows x64"></a>
 </p>
 
-<p align="center">
-  <a href="#featherapi-vs-postman">vs Postman</a> &nbsp;·&nbsp;
-  <a href="docs/interaction.md">Guide (中文)</a> &nbsp;·&nbsp;
-  <a href="https://github.com/yangka1212/FeatherApi/releases">Releases</a> &nbsp;·&nbsp;
-  <a href="https://github.com/yangka1212/FeatherApi/issues">Issues</a>
-</p>
-
-![FeatherApi showing two saved cases for an order lookup, the request parameters and the JSON response for a paid order](docs/images/featherapi-overview-en.png)
+![FeatherApi showing a POST request to create an order, its JSON body and the 201 Created response](docs/images/featherapi-create-order-en.png)
 
 ## FeatherApi vs Postman
 
@@ -36,7 +29,7 @@ Both Windows desktop apps let you send requests without signing in. With Feather
 
 ## One endpoint, two cases
 
-The screenshot shows two ways to look up an order. Saving both cases lets you revisit a failure later with the exact parameters that produced it. The app's controls are in Chinese.
+The [order lookup example](docs/images/featherapi-overview-en.png) shows two cases for the same endpoint. Open the failed case to see exactly which parameters produced the error. The app's controls are in Chinese.
 
 1. **Send a request.** Run `FeatherApi.exe`, create a request and select `GET`. Press <kbd>Ctrl</kbd> + <kbd>L</kbd> to focus the address bar, enter your own endpoint URL and press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to send.
 2. **Keep a successful response.** In the example, `id=1042` returns a paid order. Open the dropdown next to **Save** (保存), select **Save as case** (另存为用例) and name it `200 · Paid`.
