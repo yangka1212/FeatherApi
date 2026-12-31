@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="824" height="502" viewBox="0 0 824 502" role="img" aria-labelledby="title">
+  <title id="title">FeatherApi 3.5.10 vs Postman 12.42.3</title>
+  <style>
+    text { font: 500 21px "Segoe UI", "Microsoft YaHei", sans-serif; fill: #202d41; font-variant-numeric: tabular-nums }
+    .head { font-weight: 700 }
+    .sub { font-size: 16px; fill: #566679 }
+    .fa { fill: #225cd7; font-weight: 700 }
+    .pm { fill: #ac4818; font-weight: 600 }
+    .track { fill: #e6edf6 }
+    .line { stroke: #dae2ed }
+    .bg { fill: #f8fafd }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3 }
+      .bg { fill: #111b29 }
+      .line { stroke: #2b3a50 }
+      .track { fill: #253651 }
+      .sub { fill: #acbacd }
+      .fa { fill: #8fbaff }
+      .pm { fill: #ffab7e }
+    }
+  </style>
+  <rect class="bg" width="824" height="502" rx="16"/>
+  <text x="24" y="41" class="head">实测指标</text>
+  <text x="230" y="41" class="fa">FeatherApi 3.5.10</text>
+  <text x="532" y="41" class="pm">Postman 12.42.3</text>
+  <g transform="translate(0 64)">
+    <path class="line" d="M24 0H800"/>
+    <text x="24" y="33">下载大小</text>
+    <text x="24" y="56" class="sub">独立 EXE / 安装包</text>
+    <text x="230" y="33" class="fa">1.32 MiB</text>
+    <text x="532" y="33">210.71 MiB</text>
+    <rect x="230" y="46" width="268" height="8" rx="2" class="track"/>
+    <rect x="230" y="46" width="1.67" height="8" rx="1" fill="#397dff"/>
+    <rect x="532" y="46" width="268" height="8" rx="2" fill="#f28349"/>
+  </g>
+  <g transform="translate(0 136)">
+    <path class="line" d="M24 0H800"/>
+    <text x="24" y="33">空闲内存</text>
+    <text x="24" y="56" class="sub">私有工作集</text>
+    <text x="230" y="33" class="fa">18.8 MiB</text>
+    <text x="532" y="33">403.3 MiB</text>
+    <rect x="230" y="46" width="268" height="8" rx="2" class="track"/>
+    <rect x="230" y="46" width="12.51" height="8" rx="1" fill="#397dff"/>
+    <rect x="532" y="46" width="268" height="8" rx="2" fill="#f28349"/>
+  </g>
+  <g transform="translate(0 208)">
+    <path class="line" d="M24 0H800"/>
+    <text x="24" y="43">主窗口出现</text>
+    <text x="230" y="33" class="fa">102 ms</text>
+    <text x="532" y="33">671 ms</text>
+    <rect x="230" y="46" width="268" height="8" rx="2" class="track"/>
+    <rect x="230" y="46" width="40.88" height="8" rx="1" fill="#397dff"/>
+    <rect x="532" y="46" width="268" height="8" rx="2" fill="#f28349"/>
+  </g>
+  <g transform="translate(0 280)">
+    <path class="line" d="M24 0H800"/>
+    <text x="24" y="43">发送按钮可见</text>
+    <text x="230" y="33" class="fa">365 ms</text>
+    <text x="532" y="33">2,408 ms</text>
+    <rect x="230" y="46" width="268" height="8" rx="2" class="track"/>
+    <rect x="230" y="46" width="40.59" height="8" rx="1" fill="#397dff"/>
+    <rect x="532" y="46" width="268" height="8" rx="2" fill="#f28349"/>
+  </g>
+  <g transform="translate(0 352)">
+    <path class="line" d="M24 0H800"/>
+    <text x="24" y="43">应用进程</text>
+    <text x="230" y="33" class="fa">1</text>
+    <text x="532" y="33">5</text>
+    <rect x="230" y="46" width="268" height="8" rx="2" class="track"/>
+    <rect x="230" y="46" width="53.60" height="8" rx="1" fill="#397dff"/>
+    <rect x="532" y="46" width="268" height="8" rx="2" fill="#f28349"/>
+  </g>
+  <g transform="translate(0 424)">
+    <path class="line" d="M24 0H800"/>
+    <text x="24" y="43">请求编辑页签</text>
+    <text x="230" y="33" class="fa">3</text>
+    <text x="532" y="33">7</text>
+    <rect x="230" y="46" width="268" height="8" rx="2" class="track"/>
+    <rect x="230" y="46" width="114.86" height="8" rx="1" fill="#397dff"/>
+    <rect x="532" y="46" width="268" height="8" rx="2" fill="#f28349"/>
+  </g>
+</svg>

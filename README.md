@@ -18,35 +18,9 @@
 
 ## FeatherApi vs Postman
 
-在同一台 Windows 11 x64 电脑上，两款客户端都免登录打开一个空白 GET 请求。取 5 轮热启动的中位数，FeatherApi 的「发送」按钮**提前约 2 秒出现**，空闲内存占用**低约 95%**。
+**测试环境**　Windows 11 x64 · Intel Core i5-13600KF · 免登录，单个空白 GET 请求 · 5 轮热启动取中位数 · 静置 10 秒测内存
 
-| Win64 | FeatherApi 3.5.10 | Postman 12.42.3 |
-| --- | --- | --- |
-| 下载大小 | **1.32 MiB** 独立 EXE | 210.71 MiB 安装包 |
-| 窗口出现 | **102 ms** | 671 ms |
-| 发送按钮可见 | **365 ms** | 2,408 ms |
-| 空闲内存 | **18.8 MiB** | 403.3 MiB |
-| 应用进程 | **1 个** | 5 个 |
-| 请求编辑页签 | **3 个** | 7 个 |
-| 点击放大 | [<img src="docs/images/featherapi-3.5.10-get.png" width="320" alt="FeatherApi 空白 GET 请求，左侧为接口目录，右侧为请求和响应">](docs/images/featherapi-3.5.10-get.png) | [<img src="docs/images/postman-12.42.3-get.png" width="320" alt="Postman 轻量客户端的空白 GET 请求，左侧为历史记录">](docs/images/postman-12.42.3-get.png) |
-
-FeatherApi 的请求区只保留 **Params、Headers、Body** 三个页签。无需登录，就能在左侧目录展开接口和用例，或在地址栏切换 Host。[Postman 轻量客户端](https://learning.postman.com/docs/getting-started/basics/using-api-client/)还提供授权、预请求脚本、测试和设置，登录工作区后可使用集合与环境。
-
-<details>
-<summary><strong>测试方法与 5 轮原始数据</strong></summary>
-
-- **版本与下载**　[FeatherApi 独立 EXE](https://github.com/yangka1212/FeatherApi/releases/tag/v3.5.10) 为 1,379,840 字节，约为 [Postman 官方安装包](https://dl.pstmn.io/download/version/12.42.3/windows_64)（220,949,984 字节）的 1/160。Postman 安装包与 [WinGet 校验值](https://github.com/microsoft/winget-pkgs/blob/master/manifests/p/Postman/Postman/12.42.3/Postman.Postman.installer.yaml)一致。测试时直接从解包目录运行 Postman，程序文件合计 556.45 MiB。
-- **测试环境**　Windows 11 x64，Intel Core i5-13600KF。两款应用完成首次启动后交替运行，每次退出再启动，保留系统缓存。表中耗时与内存取中位数，结果会随机器和工作区变化。
-- **启动计时**　在创建进程前开始计时，分别记录主窗口首次可见、窗口截图中首次出现蓝色发送按钮的时间。计时包含检测开销。全程未发送请求，不涉及接口响应时间。
-- **内存**　显示发送按钮后静置 10 秒，合计本次启动的同名应用进程的[私有工作集](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2)，不计共享内存和第三方输入法进程。
-
-| 按轮次排列 | FeatherApi | Postman |
-| --- | --- | --- |
-| 主窗口 ms | 105.1, 102.4, 102.3, 102.0, 102.1 | 684.9, 651.6, 674.3, 670.6, 669.1 |
-| 发送按钮 ms | 1106.7, 372.7, 335.1, 364.7, 337.8 | 2433.1, 2323.4, 2514.6, 2408.1, 2404.7 |
-| 空闲内存 MiB | 19.5, 18.7, 18.8, 18.8, 18.9 | 415.5, 400.5, 403.3, 406.0, 401.8 |
-
-</details>
+![FeatherApi 3.5.10 与 Postman 12.42.3 对比，下载 1.32 与 210.71 MiB，空闲内存 18.8 与 403.3 MiB，窗口出现 102 与 671 ms，发送按钮可见 365 与 2408 ms，进程 1 与 5 个，编辑页签 3 与 7 个](docs/images/benchmark-zh.svg)
 
 ## 一个接口，两个用例
 
