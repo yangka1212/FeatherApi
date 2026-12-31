@@ -1162,6 +1162,24 @@ static void runResponseFindTests(const std::shared_ptr<TabState>& tab,ApiRequest
         SendMessageW(gResponseFindClose,BM_CLICK,0,0);
     }
 }
+struct TreeRedrawProbe {
+    bool redrawEnabled=true;
+    int resets=0,inserts=0,deletes=0,labels=0,redrawPauses=0;
+};
+static LRESULT CALLBACK observeTreeRedraw(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
+    auto& probe=*(TreeRedrawProbe*)data;
+    if(message==WM_SETREDRAW){
+        probe.redrawEnabled=w!=FALSE;
+        if(!probe.redrawEnabled)++probe.redrawPauses;
+    }
+    if(message==TVM_INSERTITEMW)++probe.inserts;
+    if(message==TVM_SETITEMW && (((TVITEMW*)l)->mask&TVIF_TEXT))++probe.labels;
+    if(message==TVM_DELETEITEM){
+        if((HTREEITEM)l==TVI_ROOT)++probe.resets;
+        else ++probe.deletes;
+    }
+    return DefSubclassProc(h,message,w,l);
+}
 static void runSidebarSearchTests() {
     auto& root=*gData.folders[0];
     auto nested=std::make_unique<ApiFolder>();nested->id="search-folder";nested->name="Billing archive";nested->expanded=false;
@@ -1172,19 +1190,23 @@ static void runSidebarSearchTests() {
     auto nestedPtr=nested.get();auto requestPtr=request.get();
     auto matchPtr=match.get();auto otherPtr=other.get();
     request->cases.push_back(std::move(match));request->cases.push_back(std::move(other));
-    nested->requests.push_back(std::move(request));root.children.push_back(std::move(nested));rebuildTree();
+    nested->requests.push_back(std::move(request));root.children.push_back(std::move(nested));
     auto duplicate=std::make_unique<ApiRequest>();duplicate->id="duplicate-search-name";duplicate->name=requestPtr->name;
     duplicate->method="POST";duplicate->url="https://example.invalid/refund?token=private";
     auto duplicatePtr=duplicate.get();nestedPtr->requests.push_back(std::move(duplicate));
+    rebuildTree();
+    TreeRedrawProbe probe;SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&probe);
+    const auto initialFolderItem=findTreeValue(NodeRef::Kind::Folder,nestedPtr);
     HTREEITEM initialRequestItem=findTreeValue(NodeRef::Kind::Request,requestPtr);
     check(initialRequestItem&&!treeItemIsRevealed(initialRequestItem),
           "sidebar fixture request starts hidden inside a collapsed folder");
 
-    setText(gSearch,L"Refund hidden-only");rebuildTree();
+    setText(gSearch,L"Refund hidden-only");refreshSidebar();
     HTREEITEM folderItem=findTreeValue(NodeRef::Kind::Folder,nestedPtr);
     HTREEITEM requestItem=findTreeValue(NodeRef::Kind::Request,requestPtr);
     HTREEITEM caseItem=findTreeValue(NodeRef::Kind::Case,matchPtr);
-    check(folderItem&&requestItem&&caseItem&&treeItemIsRevealed(caseItem)&&
+    check(!probe.resets && !probe.inserts && folderItem==initialFolderItem && requestItem==initialRequestItem &&
+          caseItem&&treeItemIsRevealed(caseItem)&&
           (TreeView_GetItemState(gTree,folderItem,TVIS_EXPANDED)&TVIS_EXPANDED)&&
           (TreeView_GetItemState(gTree,requestItem,TVIS_EXPANDED)&TVIS_EXPANDED),
           "searching a case name reveals its folder, request, and case");
@@ -1197,10 +1219,17 @@ static void runSidebarSearchTests() {
     check(!nestedPtr->expanded&&!gExpandedRequests.count(requestPtr->id),
           "toggling search results does not replace the user's unfiltered expansion state");
 
-    setText(gSearch,L"Billing upload");rebuildTree();
+    setText(gSearch,L"Billing upload");refreshSidebar();
     requestItem=findTreeValue(NodeRef::Kind::Request,requestPtr);
-    check(requestItem&&treeItemIsRevealed(requestItem),"request name search reveals a nested request");
+    check(!probe.resets && requestItem==initialRequestItem && treeItemIsRevealed(requestItem),
+          "switching from case to request search reuses the matching branch");
     auto secondItem=findTreeValue(NodeRef::Kind::Request,duplicatePtr);
+    TreeView_Expand(gTree,folderItem,TVE_COLLAPSE);
+    probe={};
+    setText(gSearch,L"billing upl");refreshSidebar();
+    check(!probe.resets && !probe.deletes && !probe.inserts && !probe.labels && !treeItemIsRevealed(requestItem),
+          "refining a filter with unchanged matches keeps manual collapse and leaves the rows untouched");
+    TreeView_Expand(gTree,folderItem,TVE_EXPAND);
     wchar_t label[128]{};TVITEMW info{};info.hItem=secondItem;info.mask=TVIF_TEXT;info.pszText=label;info.cchTextMax=128;
     TreeView_GetItem(gTree,&info);
     check(wstring(label)==L"POST Billing upload  /refund","duplicate hits expose method and path without query values");
@@ -1229,14 +1258,20 @@ static void runSidebarSearchTests() {
     check(selectedTab()==previous,"IME confirmation does not open a search result");
     SendMessageW(gSearch,WM_IME_ENDCOMPOSITION,0,0);SendMessageW(gSearch,WM_KEYDOWN,VK_RETURN,0);
     check(selectedTab()&&selectedTab()->request==duplicatePtr,"Enter opens the highlighted duplicate");
-    if(selectedTab()&&selectedTab()->request==duplicatePtr)closeTab(gSelectedTab,false);
+    if(selectedTab() && selectedTab()!=previous)closeTab(gSelectedTab,false);
     SetFocus(gSearch);SendMessageW(gSearch,WM_KEYDOWN,VK_ESCAPE,0);
-    check(textOf(gSearch).empty()&&gRenderedSearch.empty(),"Escape clears the filter and restores the tree");
-    setText(gSearch,L"search-by-url");rebuildTree();
+    info.hItem=initialRequestItem;
+    check(textOf(gSearch).empty() && gRenderedSearch.empty() && !probe.resets &&
+          findTreeRequest(requestPtr)==initialRequestItem && TreeView_GetItem(gTree,&info) &&
+          wstring(label)==L"Billing upload" && !treeItemIsRevealed(initialRequestItem),
+          "Escape restores the original label and collapsed folder without replacing a matching item");
+    setText(gSearch,L"search-by-url");refreshSidebar();
     requestItem=findTreeValue(NodeRef::Kind::Request,requestPtr);
-    check(requestItem&&treeItemIsRevealed(requestItem),"URL search reveals a nested request");
+    check(requestItem==initialRequestItem && treeItemIsRevealed(requestItem) &&
+          TreeView_GetItem(gTree,&info) && wstring(label)==L"GET Billing upload",
+          "URL search updates the retained label and reveals the nested request");
 
-    setText(gSearch,L"missing-search-result");rebuildTree();
+    setText(gSearch,L"missing-search-result");refreshSidebar();
     check((GetWindowLongPtrW(gClearSearch,GWL_STYLE)&WS_VISIBLE)&&
           (GetWindowLongPtrW(gSearchEmpty,GWL_STYLE)&WS_VISIBLE)&&!TreeView_GetCount(gTree),
           "an unmatched filter shows an empty message and a clear button");
@@ -1254,14 +1289,9 @@ static void runSidebarSearchTests() {
     check(folderItem&&requestItem&&!treeItemIsRevealed(requestItem)&&!nestedPtr->expanded&&
           !gExpandedRequests.count(requestPtr->id),
           "clearing search restores the user's collapsed tree state");
+    check(!probe.resets,"entering, changing and clearing an empty search never sends a tree reset");
+    RemoveWindowSubclass(gTree,observeTreeRedraw,72);
     root.children.pop_back();rebuildTree();
-}
-struct TreeRedrawProbe {bool redrawEnabled=true;int resets=0,unbatchedResets=0;};
-static LRESULT CALLBACK observeTreeRedraw(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
-    auto& probe=*(TreeRedrawProbe*)data;
-    if(message==WM_SETREDRAW)probe.redrawEnabled=w!=FALSE;
-    if(message==TVM_DELETEITEM&&(HTREEITEM)l==TVI_ROOT){++probe.resets;if(probe.redrawEnabled)++probe.unbatchedResets;}
-    return DefSubclassProc(h,message,w,l);
 }
 static void runTreeExpansionTests(ApiRequest* request,ApiRequest* second) {
     auto folder=gData.folders[0].get();const int saves=saveCalls;
@@ -1297,6 +1327,390 @@ static void runTreeExpansionTests(ApiRequest* request,ApiRequest* second) {
     check(probe.resets==0,"closing clean active, inactive, and all tabs never clears the sidebar tree");
     RemoveWindowSubclass(gTree,observeTreeRedraw,72);
     TreeView_Expand(gTree,folderItem(),TVE_EXPAND);openRequest(request);
+}
+static void runRenameTreeTests(ApiRequest* anchor) {
+    auto root=gData.folders.front().get();
+    auto folder=createFolder(root,L"Original");
+    folder->requests.push_back(cloneRequest(*root->requests.front()));
+    auto request=folder->requests.front().get();
+    auto item=request->cases.front().get();
+    showInsertedRequest(*folder,*request);
+    auto top=findTreeRequest(anchor);
+    auto folderRow=findTreeValue(NodeRef::Kind::Folder,folder);
+    auto requestRow=findTreeRequest(request);
+    auto caseRow=findTreeValue(NodeRef::Kind::Case,item);
+    TreeRedrawProbe probe;SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&probe);
+    auto rename=[&](UINT command,const wchar_t* name){
+        static const wchar_t* input;
+        input=name;
+        auto accept=[](HWND,UINT,UINT_PTR,DWORD){
+            HWND dialog=GetLastActivePopup(gWindow);
+            if(SetDlgItemTextW(dialog,IDC_PROMPT_EDIT,input))SendMessageW(dialog,WM_COMMAND,IDOK,0);
+        };
+        probe={};
+        auto timer=SetTimer(nullptr,0,30,accept);
+        if(!timer){check(false,"install rename dialog timer");return;}
+        SendMessageW(gWindow,WM_COMMAND,command,0);
+        KillTimer(nullptr,timer);
+    };
+    auto changedOnly=[&](HTREEITEM row,const wchar_t* name){
+        wchar_t label[64]{};
+        TVITEMW info{};info.hItem=row;info.mask=TVIF_TEXT;info.pszText=label;info.cchTextMax=64;
+        return !probe.resets && !probe.deletes && !probe.inserts && !probe.redrawPauses && probe.labels==1 &&
+               TreeView_GetItem(gTree,&info) && wstring(label)==name &&
+               TreeView_GetSelection(gTree)==row && TreeView_GetFirstVisible(gTree)==top;
+    };
+    // The native selection can be above the viewport when the user presses F2.
+    TreeView_SelectItem(gTree,folderRow);TreeView_Expand(gTree,folderRow,TVE_COLLAPSE);
+    TreeView_SelectSetFirstVisible(gTree,top);
+    rename(IDM_FOLDER_RENAME,L"Renamed folder");
+    check(changedOnly(folderRow,L"Renamed folder") && !treeItemIsRevealed(requestRow),
+          "renaming a collapsed folder updates its label without scrolling back to it");
+    TreeView_Expand(gTree,folderRow,TVE_EXPAND);openRequest(request);
+    TreeView_SelectSetFirstVisible(gTree,top);
+    rename(IDM_REQUEST_RENAME,L"Renamed request");
+    check(changedOnly(requestRow,L"Renamed request") && !treeItemIsRevealed(caseRow),
+          "renaming a request retains its collapsed case list and the visible page");
+    rename(IDM_REQUEST_RENAME,L"Renamed request");
+    check(!probe.labels && !probe.resets && TreeView_GetFirstVisible(gTree)==top,
+          "confirming an unchanged name leaves the tree untouched");
+    TreeView_Expand(gTree,requestRow,TVE_EXPAND);openRequest(request,item);
+    TreeView_SelectSetFirstVisible(gTree,top);
+    rename(IDM_REQUEST_RENAME,L"scroll-case");
+    check(changedOnly(caseRow,L"scroll-case") && treeItemIsRevealed(caseRow) &&
+          selectedTab()->caseSnapshot->name=="scroll-case",
+          "renaming a case updates its open tab and keeps the selection offscreen");
+
+    setText(gSearch,L"scroll-");refreshSidebar();
+    caseRow=findTreeValue(NodeRef::Kind::Case,item);
+    auto next=TreeView_GetNextVisible(gTree,caseRow);
+    selectTreeValue(NodeRef::Kind::Case,item);
+    TreeView_SelectSetFirstVisible(gTree,next);
+    rename(IDM_REQUEST_RENAME,L"scroll-case updated");
+    check(!probe.resets && !probe.deletes && !probe.inserts && probe.labels==1 &&
+          TreeView_GetSelection(gTree)==caseRow && TreeView_GetFirstVisible(gTree)==next,
+          "a renamed search hit keeps its selected row without scrolling back to it");
+    TreeView_SelectSetFirstVisible(gTree,caseRow);
+    rename(IDM_REQUEST_RENAME,L"Other case");
+    check(!probe.resets && !probe.inserts && !findTreeValue(NodeRef::Kind::Folder,folder) &&
+          !gTreeSelection && !TreeView_GetSelection(gTree) && textOf(gSearch)==L"scroll-" &&
+          next && TreeView_GetFirstVisible(gTree)==next,
+          "renaming the first matching case out of the filter preserves the next visible hit");
+    RemoveWindowSubclass(gTree,observeTreeRedraw,72);
+    setText(gSearch,L"");refreshSidebar();
+    deleteConfirmedFolder(folder);
+}
+static void runFolderTreeTests(ApiRequest* anchor) {
+    auto folderRow=[](ApiFolder* folder){return findTreeValue(NodeRef::Kind::Folder,folder);};
+    auto root=gData.folders.front().get();
+    auto source=root->requests.front().get();
+    auto sourceRow=findTreeRequest(source);
+    auto top=findTreeRequest(anchor);
+    const auto originalTab=selectedTab();
+    const auto originalCount=TreeView_GetCount(gTree);
+    TreeView_SelectSetFirstVisible(gTree,top);
+    TreeRedrawProbe probe;SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&probe);
+    auto branch=createFolder(root,L"Orders");
+    auto request=createRequest(branch,L"List");
+    auto nested=createFolder(branch,L"Archived");
+    auto branchRow=folderRow(branch);
+    auto nestedRow=folderRow(nested);
+    check(!probe.resets && probe.inserts==3 && !probe.deletes && branchRow && nestedRow && TreeView_GetFirstVisible(gTree)==top &&
+          treeItemIsRevealed(findTreeRequest(request)) &&
+          TreeView_GetChild(gTree,folderRow(root))==branchRow && TreeView_GetNextSibling(gTree,branchRow)==sourceRow &&
+          TreeView_GetChild(gTree,branchRow)==nestedRow && TreeView_GetNextSibling(gTree,nestedRow)==findTreeRequest(request),
+          "new subfolders precede existing requests without replacing sibling rows");
+    duplicateRequest(source);
+    auto copy=selectedTab()->request;
+    check(!probe.resets && copy!=source && copy->cases.size()==1 &&
+          TreeView_GetNextSibling(gTree,sourceRow)==findTreeRequest(copy) && TreeView_GetChild(gTree,findTreeRequest(copy)),
+          "duplicating a request inserts its cases next to the source");
+    moveRequestDirect(copy,nested);
+    auto copyRow=findTreeRequest(copy);
+    auto caseRow=findTreeValue(NodeRef::Kind::Case,copy->cases.front().get());
+    check(!probe.resets && copyRow && caseRow && TreeView_GetParent(gTree,copyRow)==nestedRow &&
+          TreeView_GetParent(gTree,caseRow)==copyRow && findTreeRequest(source)==sourceRow,
+          "moving a copied request reparents its cases and keeps unrelated rows");
+    openRequest(request);
+    TreeView_SelectSetFirstVisible(gTree,top);
+    probe={};
+    deleteConfirmedRequest(request);
+    check(!probe.resets && !probe.inserts && probe.deletes==1 && branch->requests.empty() &&
+          TreeView_GetFirstVisible(gTree)==top && findTreeRequest(copy)==copyRow && gTabs.size()==2,
+          "deleting an open request removes its row and tab without scrolling to another tab");
+    TreeView_Expand(gTree,branchRow,TVE_EXPAND);
+    TreeView_Expand(gTree,nestedRow,TVE_EXPAND);
+    TreeView_Expand(gTree,copyRow,TVE_EXPAND);
+    openRequest(copy,copy->cases.front().get());
+    TreeView_SelectSetFirstVisible(gTree,top);
+    gDragRequest=source;gDragTarget=nested;gDragHover=nestedRow;
+    deleteConfirmedFolder(branch);
+    check(!probe.resets && !probe.inserts && TreeView_GetCount(gTree)==originalCount && findTreeRequest(source)==sourceRow &&
+          TreeView_GetFirstVisible(gTree)==top && gTabs.size()==1 && selectedTab()==originalTab &&
+          !gDragRequest && !gDragTarget && !gDragHover,
+          "deleting a nested branch closes its request and case tabs and preserves the visible page");
+
+    setText(gSearch,L"catalog-match");refreshSidebar();
+    probe={};
+    auto extra=createFolder(nullptr,L"Other");
+    auto hidden=createRequest(extra,L"Hidden");
+    check(!probe.resets && !probe.inserts && !TreeView_GetRoot(gTree) && textOf(gSearch)==L"catalog-match",
+          "creating a nonmatching folder and request keeps the active empty filter");
+    auto hit=createRequest(extra,L"catalog-match");
+    check(!probe.resets && folderRow(extra) && findTreeRequest(hit) && !findTreeRequest(hidden) &&
+          TreeView_GetChild(gTree,folderRow(extra))==findTreeRequest(hit),
+          "creating a matching request inserts its hidden parent and only the matching row");
+    auto hitRow=findTreeRequest(hit);
+    auto filteredOut=createRequest(extra,L"Outside current search");
+    check(!gTreeSelection && !TreeView_GetSelection(gTree) && selectedTab()->request==filteredOut &&
+          findTreeRequest(hit)==hitRow && !findTreeRequest(filteredOut),
+          "opening a filtered-out request clears the previous tree command target without replacing the hit");
+    deleteConfirmedRequest(filteredOut);
+    deleteConfirmedRequest(hit);
+    check(!probe.resets && !TreeView_GetRoot(gTree) && textOf(gSearch)==L"catalog-match",
+          "removing the last matching request hides its ancestor without clearing the filter");
+    setText(gSearch,L"");refreshSidebar();
+    check(TreeView_GetNextSibling(gTree,folderRow(root))==folderRow(extra) && findTreeRequest(hidden) &&
+          TreeView_GetChild(gTree,folderRow(extra))==findTreeRequest(hidden),
+          "clearing the filter shows the surviving new folder and request in order");
+    auto existing=createFolder(extra,L"Existing");
+    auto existingRow=folderRow(existing);
+    auto hiddenRow=findTreeRequest(hidden);
+    OpenApiImportPlan plan;
+    plan.groups={{"Existing",{0}},{"New",{0}},{"",{1}}};
+    plan.requests.resize(2);
+    plan.requests[0].name="Tagged";plan.requests[0].method="GET";plan.requests[0].url="/tagged";
+    plan.requests[1].name="Direct";plan.requests[1].method="GET";plan.requests[1].url="/direct";
+    auto import=[&](){
+        SaveSelection changed;
+        applyOpenApiImport(*extra,plan,true,&changed.requests);
+        gSidebar.mergeImport(*extra,changed.requests);
+        return saveSelection(std::move(changed),false);
+    };
+    probe={};
+    check(import() && !probe.resets && probe.inserts==4 && !probe.deletes &&
+          folderRow(existing)==existingRow && TreeView_GetNextSibling(gTree,existingRow)==folderRow(extra->children.back().get()) &&
+          TreeView_GetNextSibling(gTree,folderRow(extra->children.back().get()))==hiddenRow &&
+          TreeView_GetNextSibling(gTree,hiddenRow)==findTreeRequest(extra->requests.back().get()),
+          "import appends tagged and direct requests while preserving existing folders and sibling order");
+    auto direct=findTreeRequest(extra->requests.back().get());
+    plan.requests[1].name="Updated";
+    probe={};
+    check(import() && !probe.resets && !probe.inserts && !probe.deletes && extra->requests.back()->name=="Updated" &&
+          findTreeRequest(extra->requests.back().get())==direct,"overwriting an imported request reuses its row");
+    deleteConfirmedFolder(extra);
+    RemoveWindowSubclass(gTree,observeTreeRedraw,72);
+}
+static void runCatalogTreeTests() {
+    const auto original=gSavedContent;
+    const auto previousSave=gServices.saveChanges;
+    gServices.saveChanges=[](const AppData&,const SaveDelta&){return WorkspaceSave::Saved;};
+    auto& requests=gData.folders.front()->requests;
+    const size_t count=requests.size();
+    // Leave a full page of siblings below the selected request so the tree can scroll.
+    const UINT rows=TreeView_GetVisibleCount(gTree)+4;
+    for(UINT i=0;i<rows;++i){
+        auto row=std::make_unique<ApiRequest>();
+        row->name=row->id="scroll-"+std::to_string(i);
+        requests.push_back(std::move(row));
+    }
+    auto target=requests[count+1].get();
+    rebuildTree();
+    auto next=findTreeRequest(requests[count+2].get());
+    TreeRedrawProbe probe;SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&probe);
+    {
+        const auto active=selectedTab();
+        auto folder=TreeView_GetRoot(gTree);
+        auto other=requests[1].get();
+        for(bool closeOthers:{false,true}){
+            openRequest(other);
+            int background=gSelectedTab;
+            openRequest(active->request);
+            TreeView_SelectItem(gTree,folder);
+            TreeView_SelectSetFirstVisible(gTree,next);
+            if(closeOthers)closeTabRange(gSelectedTab,IDM_TAB_CLOSE_OTHERS);
+            else closeTab(background);
+            check(!probe.resets && gTabs.size()==1 && selectedTab()==active &&
+                  TreeView_GetSelection(gTree)==folder && TreeView_GetFirstVisible(gTree)==next,
+                  closeOthers?"closing other tabs preserves the selected folder and scroll position":
+                              "closing a background tab preserves the selected folder and scroll position");
+        }
+        openRequest(other);
+        TreeView_SelectSetFirstVisible(gTree,next);
+        closeTab(gSelectedTab);
+        check(!probe.resets && selectedTab()==active && TreeView_GetSelection(gTree)==findTreeRequest(active->request) &&
+              TreeView_GetFirstVisible(gTree)==next,
+              "closing the active tab selects the surviving request without scrolling back to it");
+    }
+    openRequest(target);
+    {
+        const auto retained=findTreeRequest(target);
+        const auto originalCount=TreeView_GetCount(gTree);
+        TreeView_SelectSetFirstVisible(gTree,next);
+        setText(gSearch,L"scroll-1");refreshSidebar();
+        setText(gSearch,L"scroll-");refreshSidebar();
+        check(!probe.resets && findTreeRequest(target)==retained &&
+              TreeView_GetNextSibling(gTree,retained)==findTreeRequest(requests[count+2].get()),
+              "broadening a search inserts siblings around existing results in catalog order");
+        setText(gSearch,L"no such row");refreshSidebar();
+        SendMessageW(gClearSearch,BM_CLICK,0,0);
+        next=findTreeRequest(requests[count+2].get());
+        check(!probe.resets && TreeView_GetCount(gTree)==originalCount && TreeView_GetFirstVisible(gTree)==next &&
+              gTreeSelection && gTreeSelection->value==target && TreeView_GetSelection(gTree)==findTreeRequest(target),
+              "clearing an empty filter restores the pre-search viewport and selection");
+    }
+    const auto tab=selectedTab();
+    auto append=[&](const wchar_t* name){
+        auto draft=captureCaseDraft(*tab,false);
+        auto item=draft.get();
+        saveCaseDraft(tab,name,std::move(draft));
+        return item;
+    };
+    auto row=[](ApiRequestCase* item){return findTreeValue(NodeRef::Kind::Case,item);};
+    auto top=findTreeRequest(requests[count].get());
+    auto parent=findTreeRequest(target);
+    TreeView_SelectSetFirstVisible(gTree,top);
+    probe={};
+    auto first=append(L"receipt one");
+    check(!probe.resets && probe.inserts==1 && findTreeRequest(target)==parent && findTreeRequest(requests[count+2].get())==next &&
+          TreeView_GetFirstVisible(gTree)==top && TreeView_GetSelection(gTree)==parent &&
+          row(first) && TreeView_GetChild(gTree,parent)==row(first) && !treeItemIsRevealed(row(first)),
+          "the first Save Case inserts one child without scrolling, expanding or replacing sidebar rows");
+    TreeView_Expand(gTree,parent,TVE_EXPAND);
+    TreeView_SelectSetFirstVisible(gTree,next);
+    auto firstRow=row(first);
+    auto second=append(L"receipt two");
+    check(!probe.resets && probe.inserts==2 && TreeView_GetFirstVisible(gTree)==next && TreeView_GetSelection(gTree)==parent &&
+          firstRow && row(first)==firstRow && row(second) && TreeView_GetNextSibling(gTree,firstRow)==row(second) &&
+          treeItemIsRevealed(row(second)),
+          "appending to an expanded request above the viewport keeps the same first visible sibling");
+    {
+        const auto save=gServices.saveChanges;
+        const auto previousChoice=closeChoice;
+        const auto previousPrompts=closePrompts;
+        const auto previousFailure=gSaveFailed;
+        const auto previousLabel=textOf(gSave);
+        gServices.saveChanges=[](const AppData&,const SaveDelta&){return WorkspaceSave::Failed;};
+        probe={};
+        auto draft=append(L"failed receipt");
+        gServices.saveChanges=save;
+        check(!probe.resets && probe.inserts==1 && selectedTab()->requestCase==draft && tabDirty(*selectedTab()) &&
+              row(draft) && treeItemIsRevealed(row(draft)) && TreeView_GetFirstVisible(gTree)==next,
+              "a failed Save Case opens the editable draft without scrolling back to the expanded request");
+        closeChoice=IDNO;
+        closeTab(gSelectedTab);
+        closeChoice=previousChoice;
+        closePrompts=previousPrompts;
+        gSaveFailed=previousFailure;
+        KillTimer(gWindow,SAVE_FEEDBACK_TIMER);
+        setText(gSave,previousLabel);
+        updateDirtyStatus();
+        check(!probe.resets && probe.deletes==1 && selectedTab()==tab && target->cases.size()==2 &&
+              row(first)==firstRow && TreeView_GetFirstVisible(gTree)==next,
+              "discarding the failed draft leaves the original cases and visible page in place");
+    }
+    TreeView_Expand(gTree,parent,TVE_COLLAPSE);
+
+    setText(gSearch,L"receipt");refreshSidebar();
+    parent=findTreeRequest(target);
+    auto lastHit=row(second);
+    TreeView_Expand(gTree,parent,TVE_COLLAPSE);
+    probe={};
+    auto third=append(L"receipt three");
+    check(!probe.resets && probe.inserts==1 && findTreeRequest(target)==parent && lastHit && row(second)==lastHit &&
+          row(third) && TreeView_GetNextSibling(gTree,lastHit)==row(third) && !treeItemIsRevealed(row(third)),
+          "a matching case appends to an existing search result without undoing its manual collapse");
+
+    setText(gSearch,L"new result");refreshSidebar();
+    probe={};
+    auto hidden=append(L"unrelated");
+    check(!probe.resets && !probe.inserts && !row(hidden) && !TreeView_GetRoot(gTree),
+          "a saved case outside the active filter leaves an empty search unchanged");
+    auto match=append(L"new result");
+    check(!probe.resets && row(match) && treeItemIsRevealed(row(match)) && !row(first) && !row(second) && !row(third) &&
+          !(GetWindowLongPtrW(gSearchEmpty,GWL_STYLE)&WS_VISIBLE),
+          "a new case can turn an empty search into a visible result with only matching children");
+    setText(gSearch,L"");refreshSidebar();
+    parent=findTreeRequest(target);
+    check(parent && TreeView_GetNextSibling(gTree,parent)==findTreeRequest(requests[count+2].get()) &&
+          TreeView_GetChild(gTree,parent)==row(first) && TreeView_GetNextSibling(gTree,row(first))==row(second) &&
+          TreeView_GetNextSibling(gTree,row(second))==row(third) && TreeView_GetNextSibling(gTree,row(third))==row(hidden) &&
+          TreeView_GetNextSibling(gTree,row(hidden))==row(match),
+          "clearing the filter preserves request order and the insertion order of saved cases");
+
+    TreeView_Expand(gTree,parent,TVE_EXPAND);
+    openRequest(target,second);
+    next=findTreeRequest(requests[count+2].get());
+    TreeView_SelectSetFirstVisible(gTree,next);
+    firstRow=row(first);
+    auto thirdRow=row(third);
+    probe={};
+    deleteConfirmedCase(target,second);
+    check(!probe.resets && !probe.inserts && probe.deletes==1 && selectedTab()==tab &&
+          TreeView_GetFirstVisible(gTree)==next && findTreeRequest(target)==parent &&
+          row(first)==firstRow && row(third)==thirdRow && TreeView_GetNextSibling(gTree,firstRow)==thirdRow &&
+          treeItemIsRevealed(thirdRow),
+          "deleting the active case closes its tab without scrolling to the offscreen request or replacing sibling rows");
+
+    auto topCase=append(L"top row");
+    openRequest(requests.back().get());
+    openRequest(target,topCase);
+    TreeView_SelectSetFirstVisible(gTree,row(topCase));
+    probe={};
+    deleteConfirmedCase(target,topCase);
+    check(!probe.resets && !probe.inserts && probe.deletes==1 && TreeView_GetFirstVisible(gTree)==next &&
+          TreeView_GetSelection(gTree)==findTreeRequest(requests.back().get()),
+          "deleting the top row keeps its successor in place even when the next active tab is offscreen");
+    closeTab(gSelectedTab,false);
+
+    setText(gSearch,L"receipt");refreshSidebar();
+    parent=findTreeRequest(target);
+    thirdRow=row(third);
+    selectTreeRequest(target);TreeView_Expand(gTree,parent,TVE_COLLAPSE);
+    probe={};
+    deleteConfirmedCase(target,first);
+    check(!probe.resets && !probe.inserts && TreeView_GetSelection(gTree)==parent &&
+          row(third)==thirdRow && TreeView_GetChild(gTree,parent)==thirdRow && !treeItemIsRevealed(thirdRow),
+          "removing a search hit keeps the remaining result under its selected, collapsed parent");
+    deleteConfirmedCase(target,third);
+    check(!probe.resets && !TreeView_GetRoot(gTree) && (GetWindowLongPtrW(gSearchEmpty,GWL_STYLE)&WS_VISIBLE),
+          "deleting the last hit hides its ancestors and shows the empty search state");
+    setText(gSearch,L"");refreshSidebar();
+    parent=findTreeRequest(target);
+    check(parent && row(hidden) && row(match) && TreeView_GetChild(gTree,parent)==row(hidden) &&
+          TreeView_GetNextSibling(gTree,row(hidden))==row(match) && target->cases.size()==2,
+          "clearing the filter restores only the cases that survived deletion");
+    selectTreeRequest(target);
+    probe={};
+    deleteConfirmedCase(target,hidden);
+    deleteConfirmedCase(target,match);
+    check(!probe.resets && !probe.inserts && probe.deletes==2 && target->cases.empty() &&
+          findTreeRequest(target)==parent && TreeView_GetSelection(gTree)==parent && !TreeView_GetChild(gTree,parent),
+          "deleting the final case leaves its selected request intact without children");
+    RemoveWindowSubclass(gTree,observeTreeRedraw,72);
+    closeTab(gSelectedTab,false);
+    runRenameTreeTests(requests[count+2].get());
+    runFolderTreeTests(requests[count+2].get());
+    const auto beforeDelete=TreeView_GetCount(gTree);
+    auto successor=requests[count+2].get();
+    TreeView_SelectSetFirstVisible(gTree,findTreeRequest(target));
+    setText(gSearch,L"scroll-1");refreshSidebar();
+    selectTreeRequest(target);
+    probe={};SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&probe);
+    // An edit can flush a pending search before the debounce timer fires.
+    setText(gSearch,L"no remaining hit");
+    deleteConfirmedRequest(target);
+    check(!probe.resets && !TreeView_GetRoot(gTree) && !gTreeSelection,
+          "a pending filter and a deletion remove the old items in one update");
+    setText(gSearch,L"");refreshSidebar();
+    check(!probe.resets && TreeView_GetFirstVisible(gTree)==findTreeRequest(successor) &&
+          TreeView_GetCount(gTree)+1==beforeDelete,
+          "clearing search resumes at the successor when the original top row was deleted");
+    RemoveWindowSubclass(gTree,observeTreeRedraw,72);
+    requests.resize(count);
+    gSavedContent=original;
+    gServices.saveChanges=previousSave;
+    rebuildTree();updateDirtyStatus();
 }
 static void selectEditorPage(int page) {
     TabCtrl_SetCurSel(gEditorTabs, page);
@@ -1352,22 +1766,24 @@ static void runTreeDiscardRedrawTests(ApiRequest* request) {
     const int previousChoice=closeChoice;closeChoice=IDNO;
     const auto saved=RequestContent::from(*request);
     setText(gUrl,L"http://127.0.0.1/discard-tree-filter");saveEditor();
-    setText(gSearch,L"discard-tree-filter");rebuildTree();
+    setText(gSearch,L"discard-tree-filter");refreshSidebar();
     check(findTreeRequest(request)!=nullptr,"edited request URL appears in sidebar search before discard");
     TreeRedrawProbe probe;SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&probe);
     closeTab(gSelectedTab);
     check(gTabs.empty()&&RequestContent::from(*request)==saved&&!findTreeRequest(request),
           "discarding request changes updates sidebar search membership");
-    check(probe.resets==1&&probe.unbatchedResets==0&&probe.redrawEnabled,
-          "discard rebuilds the sidebar once with intermediate painting disabled");
+    check(!probe.resets&&!probe.inserts&&probe.deletes&&probe.redrawEnabled,
+          "discard removes the obsolete search result without rebuilding the sidebar");
 
-    setText(gSearch,L"");rebuildTree();openRequest(request);
-    auto fresh=std::make_unique<ApiRequest>();fresh->id="discard-tree-new";fresh->name="Discard tree fixture";
-    auto freshPtr=fresh.get();gData.folders[0]->requests.push_back(std::move(fresh));rebuildTree();openRequest(freshPtr);
-    probe={};closeTab(gSelectedTab);
+    setText(gSearch,L"");refreshSidebar();openRequest(request);
+    auto originalRow=findTreeRequest(request);
+    probe={};
+    createRequest(gData.folders.front().get(),L"Discard tree fixture");
+    closeTab(gSelectedTab);
     check(gTabs.size()==1&&selectedTab()->request==request&&gData.folders[0]->requests.size()==2&&
-          TreeView_GetCount(gTree)==4&&probe.resets==1&&probe.unbatchedResets==0&&probe.redrawEnabled,
-          "discarding a new request removes its tree row in one batched refresh");
+          TreeView_GetCount(gTree)==4&&findTreeRequest(request)==originalRow&&!probe.resets&&
+          probe.inserts==1&&probe.deletes==1&&probe.redrawEnabled,
+          "creating and discarding a new request inserts and removes only its own tree row");
     RemoveWindowSubclass(gTree,observeTreeRedraw,72);closeChoice=previousChoice;
 }
 static void checkFlatEditorBorder(HWND editor) {
@@ -1438,7 +1854,7 @@ static void testDeferredBody(ApiRequest* second) {
         submitted = delta.requests.size() == 1 && delta.requests.front()->body.sameSnapshot(sent.body);
         return WorkspaceSave::Saved;
     };
-    check(saveNow(false,TreeUpdate::Repaint,true) && finishSave() && submitted && !reads && !writes &&
+    check(saveNow(false,true) && finishSave() && submitted && !reads && !writes &&
           !tabDirty(*selectedTab()) && gSavedContent.requests.at(second->id).body.sameSnapshot(sent.body),
           "the HTTP snapshot, background save and committed baseline share the same 2 MiB body");
     gServices.saveChanges = previousSave;
@@ -2086,9 +2502,11 @@ static void testScopedSaving(ApiRequest* request, ApiRequest* second, ApiRequest
     auto captured=captureCaseDraft(*parent,matchesResponse(*parent,snapshotCurrent()));
     // A different request completes while the user is naming the original case.
     finish(parent,true,false,201);
+    TreeRedrawProbe probe;SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&probe);
     reject=true;
     saveCaseDraft(parent,L"retry draft",std::move(captured));
     auto draft=selectedTab()->requestCase;
+    auto draftRow=findTreeValue(NodeRef::Kind::Case,draft);
     check(parent->statusCode==201 && draft && draft->url==second->url && draft->responseSummary=="200 OK" &&
           draft->responseBody.raw()=="saved response" && draft->responseHeaders.size()==1 &&
           draft->responseHeaders.front().value=="original",
@@ -2099,10 +2517,15 @@ static void testScopedSaving(ApiRequest* request, ApiRequest* second, ApiRequest
     reject=false;
     check(draft && saveNow() && !tabDirty(*selectedTab()) && second->cases.size()==count+1 &&
           gSavedContent.cases.count(draft->id),"Save retries the original case ID without creating a duplicate");
+    check(!probe.resets && probe.inserts==1 && draftRow && findTreeValue(NodeRef::Kind::Case,draft)==draftRow,
+          "failed Save Case inserts the draft once and retry keeps its sidebar row");
+    probe={};
     openRequest(second);reject=true;
     saveCaseDraft(parent,L"discard draft",captureCaseDraft(*parent,false));
     closeChoice=IDNO;closeTab(gSelectedTab);
-    check(second->cases.size()==count+1,"discard removes only the failed case draft");
+    check(second->cases.size()==count+1 && !probe.resets && probe.inserts==1 && probe.deletes==1 &&
+          findTreeValue(NodeRef::Kind::Case,draft)==draftRow,"discard removes only the failed case draft and its sidebar row");
+    RemoveWindowSubclass(gTree,observeTreeRedraw,72);
     reject=false;gSaveFailed=false;
 
     // Restore the shared fixture without touching the legacy JSON test file.
@@ -2466,6 +2889,7 @@ static void runControllerTests() {
     check(!workspaceDirty(),"fixture starts clean");
     runSidebarSearchTests();
     runTreeExpansionTests(request,second);
+    runCatalogTreeTests();
     runTabBodyRetentionTests(request,second);
     testDeferredBody(second);
     testImportedRawBody(second);
@@ -2498,7 +2922,7 @@ static void runControllerTests() {
     const auto priorUrl = textOf(gUrl);
     setText(gUrl, L"http://127.0.0.1/only-for-save-search");
     setText(gSearch, L"only-for-save-search");
-    rebuildTree();
+    refreshSidebar();
     check(findTreeRequest(request) != nullptr, "edited URL matches active search");
     const auto filteredItem = findTreeRequest(request);
     saveProbe = {};
@@ -2514,9 +2938,12 @@ static void runControllerTests() {
     SendMessageW(gWindow, WM_COMMAND, MAKEWPARAM(IDC_SEARCH, EN_CHANGE), (LPARAM)gSearch);
     check(!saveProbe.resets && gRenderedSearch == L"only-for-save-search",
           "typing multiple search terms defers tree refresh");
+    saveProbe = {};
     SendMessageW(gWindow, WM_TIMER, SIDEBAR_SEARCH_TIMER, 0);
+    const auto inserted=saveProbe.inserts;
     SendMessageW(gWindow, WM_TIMER, SIDEBAR_SEARCH_TIMER, 0);
-    check(saveProbe.resets == 1 && gRenderedSearch == L"127.0.0.1" && findTreeRequest(request),
+    check(!saveProbe.resets && inserted>0 && saveProbe.inserts==inserted && !saveProbe.deletes &&
+          gRenderedSearch == L"127.0.0.1" && findTreeRequest(request),
           "sidebar debounce renders only the most recent query once");
     setText(gSearch, L"new-draft-filter");
     SendMessageW(gSearch, WM_KEYDOWN, VK_DOWN, 0);
@@ -2529,10 +2956,11 @@ static void runControllerTests() {
     setText(gUrl, priorUrl);
     check(saveNow() && !findTreeRequest(request), "filter hides a reverted URL");
     setText(gSearch, L"");
-    rebuildTree();
+    refreshSidebar();
     saveProbe = {};
-    check(saveNow(false, TreeUpdate::Rebuild) && saveProbe.resets == 1 && findTreeRequest(request),
-          "structural changes refresh the sidebar exactly once");
+    const auto restoredRow=findTreeRequest(request);
+    check(saveNow() && !saveProbe.resets && restoredRow && findTreeRequest(request)==restoredRow,
+          "saving after a filter change keeps the restored sidebar rows");
     RemoveWindowSubclass(gTree, observeTreeRedraw, 93);
     openRequest(request,c);setText(gUrl,L"http://127.0.0.1/case-only");
     check(tabDirty(*selectedTab()),"case URL edits are tracked before switching tabs");
@@ -2659,9 +3087,25 @@ static void runControllerTests() {
           createBounds.top>=0&&createBounds.bottom<=emptyClient.bottom,
           "empty workspace offers a visible new-request action inside the main panel");
 
-    auto fresh=std::make_unique<ApiRequest>();fresh->id="new";fresh->name="未保存接口";auto freshPtr=fresh.get();gData.folders[0]->requests.push_back(std::move(fresh));openRequest(freshPtr);
+    createRequest(gData.folders[0].get(),L"未保存接口");
     check(!(GetWindowLongPtrW(gEmptyNewRequest,GWL_STYLE)&WS_VISIBLE),"new-request empty action hides while an editor is open");
     closeChoice=IDNO;closeTab(gSelectedTab);check(gData.folders[0]->requests.size()==2&&gTabs.empty(),"discarding an unsaved new request removes it");
+    auto savedFolders=std::move(gData.folders);
+    gSelectedFolder=nullptr;
+    rebuildTree();
+    auto only=createFolder(nullptr,L"Only");
+    createRequest(only,L"Only request");
+    TreeRedrawProbe lastRoot;
+    SetWindowSubclass(gTree,observeTreeRedraw,72,(DWORD_PTR)&lastRoot);
+    deleteConfirmedFolder(only);
+    check(!lastRoot.resets && lastRoot.inserts==1 && lastRoot.deletes==1 && gTabs.empty() &&
+          gData.folders.size()==1 && gSelectedFolder==gData.folders.front().get() && gSelectedFolder->name=="默认目录" &&
+          TreeView_GetSelection(gTree)==TreeView_GetRoot(gTree) && TreeView_GetCount(gTree)==1,
+          "deleting the last root inserts the default folder in the same incremental update");
+    RemoveWindowSubclass(gTree,observeTreeRedraw,72);
+    gData.folders.swap(savedFolders);
+    gSelectedFolder=gData.folders.front().get();
+    rebuildTree();
     openRequest(request);setText(gUrl,L"http://127.0.0.1/exit");closeChoice=IDCANCEL;SendMessageW(gWindow,WM_CLOSE,0,0);
     check(IsWindow(gWindow)&&workspaceDirty(),"cancel exit preserves the session");
     closeChoice=IDYES;failSave=true;SendMessageW(gWindow,WM_CLOSE,0,0);check(IsWindow(gWindow)&&workspaceDirty(),"failed exit save keeps the window open");failSave=false;

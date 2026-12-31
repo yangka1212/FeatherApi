@@ -1114,53 +1114,99 @@ LRESULT CALLBACK treeExpansionProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PT
 }
 void syncVisibleFolderExpansionState() {
     if (!gTree || !gRenderedSearch.empty() || !trimWide(textOf(gSearch)).empty()) return;
-    for (const auto& ref : gSidebar.nodes()) {
-        if (ref.kind != NodeRef::Kind::Folder || !ref.item) continue;
-        TVITEMW item{};
-        item.hItem = ref.item;
-        item.mask = TVIF_STATE;
-        item.stateMask = TVIS_EXPANDED;
-        if (TreeView_GetItem(gTree, &item)) ref.ownerFolder->expanded = (item.state & TVIS_EXPANDED) != 0;
-    }
+    gSidebar.syncFolderExpansion(gTree);
 }
 
-void refreshSidebar(bool structural = false) {
+// Keep detached cases alive until the native tree has released their rows.
+using RemovedCases = std::vector<std::unique_ptr<ApiRequestCase>>;
+void detachCase(ApiRequest& request, ApiRequestCase* item, RemovedCases& removed) {
+    auto& cases = request.cases;
+    auto found = std::find_if(cases.begin(), cases.end(), [item](const auto& c){ return c.get() == item; });
+    if (found == cases.end()) return;
+    gSidebar.removeBranch(item);
+    removed.push_back(std::move(*found));
+    cases.erase(found);
+    if (cases.empty()) gExpandedRequests.erase(request.id);
+}
+
+void endTreeDrag() {
+    gDragRequest=nullptr;
+    gDragTarget=nullptr;
+    gDragHover=nullptr;
+    TreeView_SelectDropTarget(gTree,nullptr);
+    if(GetCapture()==gWindow)ReleaseCapture();
+}
+
+enum class TreeScroll { Reveal, KeepPosition };
+void selectTreeTab(const std::shared_ptr<TabState>& tab, TreeScroll scroll = TreeScroll::Reveal);
+void selectTreeValue(NodeRef::Kind kind, void* value, TreeScroll scroll = TreeScroll::Reveal);
+struct SidebarFocus { NodeRef::Kind kind = NodeRef::Kind::Folder; void* value = nullptr; };
+void refreshSidebar(bool structural = false, SidebarFocus focus = {}) {
     KillTimer(gWindow, SIDEBAR_SEARCH_TIMER);
+    structural = structural || gSidebar.needsReset();
     const wstring query = trimWide(textOf(gSearch));
     const bool changed = query != gRenderedSearch;
     if (!structural && !changed && !gSidebar.hasEdits()) {
         InvalidateRect(gTree, nullptr, FALSE);
         return;
     }
+    // A filter or a deletion can invalidate the current drop target.
+    if (gDragRequest) endTreeDrag();
     const auto kind = gTreeSelection ? gTreeSelection->kind : NodeRef::Kind::Folder;
-    void* preserve = gTreeSelection && (!changed || query.empty()) ? gTreeSelection->value : nullptr;
+    void* preserve = structural && gTreeSelection ? gTreeSelection->value : nullptr;
     const bool visible = (GetWindowLongPtrW(gTree, GWL_STYLE) & WS_VISIBLE) != 0;
     if (visible) SendMessageW(gTree, WM_SETREDRAW, FALSE, 0);
     gRebuildingTree = true;
-    if (structural || changed) gTreeSelection = nullptr;
-    if (structural) gSidebar.reset(gTree, gData);
-    gSidebar.render(gTree, query, gExpandedRequests, changed && !structural);
+    const bool removedSelection = gTreeSelection && gTreeSelection->removed;
+    if (removedSelection) {
+        TreeView_SelectItem(gTree, nullptr);
+        gTreeSelection = nullptr;
+    }
+    if (structural) {
+        gTreeSelection = nullptr;
+        gSidebar.reset(gTree, gData);
+    }
+    const auto view = gSidebar.render(gTree, query, gExpandedRequests, changed && !structural);
     gRenderedSearch = query;
     const bool empty = !query.empty() && !TreeView_GetRoot(gTree);
     setVisible(gSearchEmpty, empty);
     setVisible(gClearSearch, empty);
-    if (preserve && (structural || changed)) {
-        if (auto item = gSidebar.find(kind, preserve); item && treeItemIsRevealed(item)) {
-            TreeView_SelectItem(gTree, item);
-            TreeView_EnsureVisible(gTree, item);
-        }
+    if (focus.value) {
+        auto item = gSidebar.find(focus.kind, focus.value);
+        // An empty folder had no expand button. Show its first child without
+        // reopening branches the user had explicitly collapsed.
+        auto parent = item ? TreeView_GetParent(gTree, item) : nullptr;
+        if (parent && query.empty() && TreeView_GetChild(gTree, parent) == item &&
+            !TreeView_GetNextSibling(gTree, item) && TreeView_Expand(gTree, parent, TVE_EXPAND))
+            syncVisibleFolderExpansionState();
+        // A hidden new target must not leave Delete or F2 aimed at the old row.
+        TreeView_SelectItem(gTree, item && treeItemIsRevealed(item) ? item : nullptr);
+    } else if (removedSelection) {
+        selectTreeTab(selectedTab(), TreeScroll::KeepPosition);
+        if (!gTreeSelection && gSelectedFolder)
+            selectTreeValue(NodeRef::Kind::Folder, gSelectedFolder, TreeScroll::KeepPosition);
+    } else if (!gTreeSelection) {
+        const auto item = preserve ? gSidebar.find(kind, preserve) : view.previousSelection;
+        if (item && treeItemIsRevealed(item)) TreeView_SelectItem(gTree, item);
     }
     gRebuildingTree = false;
-    if (visible) {
-        SendMessageW(gTree, WM_SETREDRAW, TRUE, 0);
+    if (visible) SendMessageW(gTree, WM_SETREDRAW, TRUE, 0);
+    setVisible(gTree, !empty);
+    if (!empty) {
+        // The tree recalculates its scroll position when redraw resumes.
+        // Restoring a hidden item would reopen a previously collapsed folder.
+        if (view.firstVisible && TreeView_GetFirstVisible(gTree) != view.firstVisible &&
+            treeItemIsRevealed(view.firstVisible))
+            TreeView_SelectSetFirstVisible(gTree, view.firstVisible);
         RedrawWindow(gTree, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME);
     }
-    setVisible(gTree, !empty);
 }
 
 void rebuildTree() { refreshSidebar(true); }
 
 void refreshRenamedNode(const void* value) {
+    if (gTreeSelection && gTreeSelection->value == value && !GetWindowTextLengthW(gSearch) &&
+        gSidebar.updateUnfilteredName(gTree, *gTreeSelection)) return;
     gSidebar.markEdited(value);
     refreshSidebar();
 }
@@ -1180,14 +1226,27 @@ HTREEITEM findTreeRequest(ApiRequest* request) {
 HTREEITEM findTreeValue(NodeRef::Kind kind,void* value) {
     return gSidebar.find(kind, value);
 }
-void selectTreeValue(NodeRef::Kind kind,void* value) {
-    if(auto item=findTreeValue(kind,value);item&&treeItemIsRevealed(item)){gSelectingTree=true;TreeView_SelectItem(gTree,item);TreeView_EnsureVisible(gTree,item);gSelectingTree=false;}
+// Automatic tab changes may move the highlight, but only explicit navigation
+// should scroll the catalog. TVM_SELECTITEM itself can move the viewport.
+void selectTreeValue(NodeRef::Kind kind, void* value, TreeScroll scroll) {
+    const auto item = findTreeValue(kind, value);
+    if (!item || !treeItemIsRevealed(item)) return;
+    const bool keep = scroll == TreeScroll::KeepPosition;
+    if (keep && item == TreeView_GetSelection(gTree)) return;
+    const auto first = keep && !gRebuildingTree ? TreeView_GetFirstVisible(gTree) : nullptr;
+    gSelectingTree = true;
+    TreeView_SelectItem(gTree, item);
+    if (!keep) TreeView_EnsureVisible(gTree, item);
+    else if (first && TreeView_GetFirstVisible(gTree) != first) TreeView_SelectSetFirstVisible(gTree, first);
+    gSelectingTree = false;
 }
-void selectTreeRequest(ApiRequest* request) {
-    if(!request)return;if(auto item=findTreeRequest(request);item&&treeItemIsRevealed(item)){gSelectingTree=true;TreeView_SelectItem(gTree,item);TreeView_EnsureVisible(gTree,item);gSelectingTree=false;}
+void selectTreeRequest(ApiRequest* request, TreeScroll scroll = TreeScroll::Reveal) {
+    if (request) selectTreeValue(NodeRef::Kind::Request, request, scroll);
 }
-void selectTreeTab(const std::shared_ptr<TabState>& tab) {
-    if(!tab)return;if(tab->requestCase)selectTreeValue(NodeRef::Kind::Case,tab->requestCase);else selectTreeRequest(tab->request);
+void selectTreeTab(const std::shared_ptr<TabState>& tab, TreeScroll scroll) {
+    if (!tab) return;
+    if (tab->requestCase) selectTreeValue(NodeRef::Kind::Case, tab->requestCase, scroll);
+    else selectTreeRequest(tab->request, scroll);
 }
 
 constexpr int SMALL_DIALOG_LABEL=910;
@@ -1409,7 +1468,7 @@ void refreshRequestTabs() {
     PostMessageW(gWindow,WM_UPDATE_TAB_OVERFLOW,0,0);
 }
 
-void openRequest(ApiRequest* request,ApiRequestCase* requestCase);
+void openRequest(ApiRequest* request,ApiRequestCase* requestCase,bool syncTree=true);
 void positionRequestTabs() {
     if(!gRequestTabs||gRequestTabViewportWidth<=0)return;
 
@@ -1996,7 +2055,6 @@ void offerConflictCopy() {
     config.pszContent=details.c_str();
     gServices.showTaskDialog(&config,&choice,nullptr,nullptr);
 }
-enum class TreeUpdate { Repaint, Rebuild };
 
 // A worker only sees its own rows and layout. The editor is free to change,
 // including HTTP completions, while the SQLite transaction is in flight.
@@ -2077,11 +2135,11 @@ void acceptCommittedRows(const SavePlan& plan){
     for(auto& root:gData.folders)visit(visit,*root);
 }
 
-bool reportSave(WorkspaceSave result,const SaveSelection& selection,bool feedback,TreeUpdate treeUpdate,
+bool reportSave(WorkspaceSave result,const SaveSelection& selection,bool feedback,
                 const std::shared_ptr<TabState>& owner){
     // Search membership follows the displayed drafts, even after a failed
     // save or a URL edit that reverted to its last persisted value.
-    refreshSidebar(treeUpdate == TreeUpdate::Rebuild);
+    refreshSidebar();
     if(result==WorkspaceSave::Saved){
         gSaveFailed=false;updateDirtyStatus();
         for(auto& tab:gTabs)if(!tab->saveError.empty()){
@@ -2114,7 +2172,7 @@ bool startSave(std::unique_ptr<SaveJob> job){
         });
     }catch(const std::exception&){
         gQueuedSaves.clear();
-        return reportSave(WorkspaceSave::Failed,job->selection,false,TreeUpdate::Repaint,job->owner.lock());
+        return reportSave(WorkspaceSave::Failed,job->selection,false,job->owner.lock());
     }
     gPendingSave=std::move(job);
     KillTimer(gWindow,SAVE_FEEDBACK_TIMER);
@@ -2132,7 +2190,7 @@ bool finishSave(bool wait=true){
         if(result==WorkspaceSave::Saved)acceptCommittedRows(job->plan);
         else gQueuedSaves.clear(); // Later deltas rely on this commit. All drafts stay in the editor.
         if(gQueuedSaves.empty())KillTimer(gWindow,SAVE_CHECK_TIMER);
-        if(!reportSave(result,job->selection,gQueuedSaves.empty(),TreeUpdate::Repaint,job->owner.lock()))
+        if(!reportSave(result,job->selection,gQueuedSaves.empty(),job->owner.lock()))
             return false;
         if(gQueuedSaves.empty())break;
         auto next=std::move(gQueuedSaves.front());
@@ -2145,7 +2203,7 @@ bool finishSave(bool wait=true){
     }
     return true;
 }
-bool saveSelection(SaveSelection selection,bool feedback,TreeUpdate treeUpdate=TreeUpdate::Repaint,bool background=false){
+bool saveSelection(SaveSelection selection,bool feedback,bool background=false){
     if(!workspaceReady())return false;
     if(!background)finishSave();
     if(gCellEditor)commitCellEditor();saveEditor();syncVisibleFolderExpansionState();
@@ -2182,21 +2240,21 @@ bool saveSelection(SaveSelection selection,bool feedback,TreeUpdate treeUpdate=T
     const auto result=gServices.saveChanges?gServices.saveChanges(gData,plan.delta):gServices.saveData(gData);
     if(result==WorkspaceSave::Saved)acceptCommittedRows(plan);
     else unstageCases(drafts);
-    return reportSave(result,selection,feedback,treeUpdate,selectedTab());
+    return reportSave(result,selection,feedback,selectedTab());
 }
-bool saveNow(bool feedback=false, TreeUpdate treeUpdate=TreeUpdate::Repaint,bool background=false) {
+bool saveNow(bool feedback=false,bool background=false) {
     SaveSelection selection;
     if (const auto tab = selectedTab()) includeTab(selection, *tab);
-    return saveSelection(std::move(selection), feedback, treeUpdate,background);
+    return saveSelection(std::move(selection),feedback,background);
 }
 bool saveAll(bool background=false) {
     SaveSelection selection;
     selection.all = true;
-    return saveSelection(std::move(selection),true,TreeUpdate::Repaint,background);
+    return saveSelection(std::move(selection),true,background);
 }
 void saveShortcut() {
     if(GetKeyState(VK_SHIFT)<0)saveAll(true);
-    else saveNow(true,TreeUpdate::Repaint,true);
+    else saveNow(true,true);
 }
 void scheduleSave() {
     SetTimer(gWindow,DIRTY_TIMER,120,nullptr);
@@ -2521,7 +2579,7 @@ void loadEditor() {
 }
 // Callers have already captured the previous view. Removing an earlier tab can
 // change the selected index without changing the editor or its undo history.
-void refreshTabSelection() {
+void refreshTabSelection(bool syncTree = true) {
     const auto tab = selectedTab();
     refreshRequestTabs();
     if (!tab || tab != gDisplayedTab.lock()) {
@@ -2529,14 +2587,14 @@ void refreshTabSelection() {
         for (int& row : gSelectedEntryRows) row = -1;
         loadEditor();
     }
-    selectTreeTab(tab);
+    if (syncTree) selectTreeTab(tab);
 }
-void openRequest(ApiRequest* request,ApiRequestCase* requestCase=nullptr) {
+void openRequest(ApiRequest* request,ApiRequestCase* requestCase=nullptr,bool syncTree) {
     commitCellEditor();saveEditor();captureView();
     for (size_t i = 0; i < gTabs.size(); ++i) {
         if (gTabs[i]->request != request || gTabs[i]->requestCase != requestCase) continue;
         gSelectedTab = (int)i;
-        refreshTabSelection();
+        refreshTabSelection(syncTree);
         return;
     }
     auto tab=std::make_shared<TabState>();tab->request=request;tab->requestCase=requestCase;
@@ -2551,16 +2609,24 @@ void openRequest(ApiRequest* request,ApiRequestCase* requestCase=nullptr) {
         tab->statusCode = (unsigned)wcstoul(tab->summary.c_str(), nullptr, 10);
     }
     gTabs.push_back(tab);gSelectedTab=(int)gTabs.size()-1;gSelectedFolder=findFolderForRequest(request);
-    refreshTabSelection();
+    refreshTabSelection(syncTree);
 }
 // Delete operations already have their own explicit confirmation.
+void removeTabAt(int index) {
+    auto tab=gTabs[(size_t)index];retireTab(tab);
+    gSelectedTab=tabSelectionAfterClose(gSelectedTab,index,(int)gTabs.size());gTabs.erase(gTabs.begin()+index);
+}
+void refreshAfterTabClose(const std::shared_ptr<TabState>& previous) {
+    refreshTabSelection(false);
+    if (auto tab = selectedTab(); tab != previous) selectTreeTab(tab, TreeScroll::KeepPosition);
+}
 void closeTab(int index,bool confirm) {
     if(index<0||index>=(int)gTabs.size())return;
     if(confirm){closeTabRange(index,0);return;}
     commitCellEditor();saveEditor();captureView();
-    auto tab=gTabs[(size_t)index];retireTab(tab);
-    gSelectedTab=tabSelectionAfterClose(gSelectedTab,index,(int)gTabs.size());gTabs.erase(gTabs.begin()+index);
-    refreshTabSelection();
+    auto previous=selectedTab();
+    removeTabAt(index);
+    refreshAfterTabClose(previous);
 }
 void closeTabRange(int contextIndex,int command) {
     finishSave();
@@ -2583,7 +2649,9 @@ void closeTabRange(int contextIndex,int command) {
             if (!saveSelection(std::move(selection), false)) return;
         }
     }
-    std::unordered_set<ApiRequest*> removeRequests;bool treeChanged=false;
+    std::unordered_set<ApiRequest*> removeRequests;
+    std::vector<std::unique_ptr<ApiRequest>> removedRequests;
+    RemovedCases removed;
     if(choice==IDNO){
         // Only discarding a new parent requires closing the other case tabs.
         // Saving the parent must leave their in-progress edits alone.
@@ -2595,14 +2663,18 @@ void closeTabRange(int contextIndex,int command) {
                     targets.push_back(tab);
         }
         for(const auto& tab:targets){
-            if(tabDirty(*tab))treeChanged=true;
             if(tab->requestCase){
                 auto found=gSavedContent.cases.find(tab->requestCase->id);
-                if(found!=gSavedContent.cases.end())found->second.apply(*tab->requestCase);
-                else {auto& cases=tab->request->cases;cases.erase(std::remove_if(cases.begin(),cases.end(),[&](const auto& c){return c.get()==tab->requestCase;}),cases.end());}
+                if(found!=gSavedContent.cases.end()){
+                    if(tabDirty(*tab))gSidebar.markEdited(tab->requestCase);
+                    found->second.apply(*tab->requestCase);
+                }else detachCase(*tab->request,tab->requestCase,removed);
             }else{
                 auto found=gSavedContent.requests.find(tab->request->id);
-                if(found!=gSavedContent.requests.end())found->second.apply(*tab->request);
+                if(found!=gSavedContent.requests.end()){
+                    if(tabDirty(*tab))gSidebar.markEdited(tab->request);
+                    found->second.apply(*tab->request);
+                }
                 else removeRequests.insert(tab->request);
             }
         }
@@ -2611,26 +2683,56 @@ void closeTabRange(int contextIndex,int command) {
     // Do not reload the discarded editor: its text must never overwrite the restored baseline.
     gTabs.erase(std::remove_if(gTabs.begin(),gTabs.end(),[&](const auto& tab){return std::find(targets.begin(),targets.end(),tab)!=targets.end();}),gTabs.end());
     for(auto request:removeRequests)if(auto folder=findFolderForRequest(request)){
-        auto& requests=folder->requests;requests.erase(std::remove_if(requests.begin(),requests.end(),[&](const auto& r){return r.get()==request;}),requests.end());
+        auto& requests=folder->requests;
+        auto row=std::find_if(requests.begin(),requests.end(),[&](const auto& r){return r.get()==request;});
+        gSidebar.removeBranch(request);
+        gExpandedRequests.erase(request->id);
+        removedRequests.push_back(std::move(*row));
+        requests.erase(row);
     }
     auto found=std::find(gTabs.begin(),gTabs.end(),previous);
     gSelectedTab=found!=gTabs.end()?(int)std::distance(gTabs.begin(),found):gTabs.empty()?-1:std::min(contextIndex,(int)gTabs.size()-1);
     // Closing tabs alone leaves the catalog intact. Only discarded edits need a tree refresh.
-    if(treeChanged)rebuildTree();
-    refreshTabSelection();updateDirtyStatus();
+    if(gSidebar.hasEdits())refreshSidebar();
+    refreshAfterTabClose(previous);updateDirtyStatus();
 }
 
+ApiFolder* createFolder(ApiFolder* parent, const wstring& name) {
+    auto folder=std::make_unique<ApiFolder>();
+    folder->id=newId();
+    folder->name=toUtf8(name);
+    auto* created=folder.get();
+    (parent ? parent->children : gData.folders).push_back(std::move(folder));
+    gSelectedFolder=created;
+    gSidebar.insertFolder(parent,*created);
+    refreshSidebar(false,{NodeRef::Kind::Folder,created});
+    setSaveStatus(L"未保存");
+    return created;
+}
 void addFolder(ApiFolder* parent) {
     wstring name;if(!prompt(parent?L"新增子目录":L"新增目录",L"请输入目录名称：",L"新目录",name))return;
-    auto folder=std::make_unique<ApiFolder>();folder->id=newId();folder->name=toUtf8(name);ApiFolder* pointer=folder.get();if(parent)parent->children.push_back(std::move(folder));else gData.folders.push_back(std::move(folder));gSelectedFolder=pointer;rebuildTree();selectTreeValue(NodeRef::Kind::Folder,pointer);setSaveStatus(L"未保存");
+    createFolder(parent,name);
+}
+void showInsertedRequest(ApiFolder& folder, ApiRequest& request, ApiRequest* before=nullptr) {
+    gSidebar.insertRequest(folder,request,before);
+    openRequest(&request,nullptr,false);
+    refreshSidebar(false,{NodeRef::Kind::Request,&request});
+    setSaveStatus(L"未保存");
+}
+ApiRequest* createRequest(ApiFolder* folder, const wstring& name) {
+    if(!folder)folder=gData.folders.empty()?createFolder(nullptr,L"默认目录"):gData.folders.front().get();
+    auto request=std::make_unique<ApiRequest>();
+    request->id=newId();
+    request->name=toUtf8(name);
+    auto* created=request.get();
+    folder->requests.push_back(std::move(request));
+    showInsertedRequest(*folder,*created);
+    SetFocus(gUrl);
+    return created;
 }
 void addRequest(ApiFolder* folder) {
     wstring name;if(!prompt(L"新增接口",L"请输入接口名称：",L"新接口",name))return;
-    if(!folder){if(gData.folders.empty()){auto f=std::make_unique<ApiFolder>();f->id=newId();f->name="默认目录";gData.folders.push_back(std::move(f));}folder=gData.folders.front().get();}
-    auto request=std::make_unique<ApiRequest>();request->id=newId();request->name=toUtf8(name);ApiRequest* pointer=request.get();folder->requests.push_back(std::move(request));
-    if(!textOf(gSearch).empty())setText(gSearch,L"");
-    rebuildTree();if(auto item=findTreeRequest(pointer))TreeView_EnsureVisible(gTree,item);
-    openRequest(pointer);SetFocus(gUrl);setSaveStatus(L"未保存");
+    createRequest(folder,name);
 }
 void showCreateMenu() {
     HMENU menu=CreatePopupMenu();
@@ -2642,53 +2744,124 @@ void showCreateMenu() {
     if(choice==IDM_FOLDER_ADD_REQUEST)addRequest(gSelectedFolder);
     else if(choice==IDM_FOLDER_ADD_CHILD)addFolder(nullptr);
 }
-void renameFolder(ApiFolder* folder) {
-    if(!folder)return;wstring result;
-    if(!prompt(L"重命名目录",L"请输入新的目录名称：",toWide(folder->name),result))return;
-    folder->name=toUtf8(result);gSelectedFolder=folder;refreshRenamedNode(folder);selectTreeValue(NodeRef::Kind::Folder,folder);setSaveStatus(L"未保存");
-}
-void renameRequest(ApiRequest* request) {
-    if(!request)return;wstring result;
-    if(!prompt(L"重命名接口",L"请输入新的接口名称：",toWide(request->name),result))return;
-    request->name=toUtf8(result);refreshRenamedNode(request);selectTreeValue(NodeRef::Kind::Request,request);refreshRequestTabs();setSaveStatus(L"未保存");
+bool promptRename(string& name, const wchar_t* title, const wchar_t* message) {
+    wstring result;
+    if (!prompt(title, message, toWide(name), result)) return false;
+    auto updated = toUtf8(result);
+    if (updated == name) return false;
+    name = std::move(updated);
+    return true;
 }
 void renameSelection() {
-    if(!gTreeSelection)return;
-    NodeRef::Kind kind=gTreeSelection->kind;void* target=gTreeSelection->value;
-    if(kind==NodeRef::Kind::Folder)renameFolder((ApiFolder*)target);
-    else if(kind==NodeRef::Kind::Request)renameRequest((ApiRequest*)target);
-    else if(kind==NodeRef::Kind::Case){
-        auto* item=static_cast<ApiRequestCase*>(target);
-        wstring name;
-        if(!prompt(L"重命名用例",L"请输入新的用例名称：",toWide(item->name),name))return;
-        if(item->name==toUtf8(name))return;
-        item->name=toUtf8(name);
-        for(auto& tab:gTabs)if(tab->requestCase==item)tab->caseSnapshot->name=item->name;
-        refreshRenamedNode(item);selectTreeValue(NodeRef::Kind::Case,item);refreshRequestTabs();updateDirtyStatus();
+    if (!gTreeSelection) return;
+    const auto kind = gTreeSelection->kind;
+    void* target = gTreeSelection->value;
+    if (kind == NodeRef::Kind::Folder) {
+        auto* folder = static_cast<ApiFolder*>(target);
+        if (!promptRename(folder->name, L"重命名目录", L"请输入新的目录名称：")) return;
+        gSelectedFolder = folder;
+    } else if (kind == NodeRef::Kind::Request) {
+        auto* request = static_cast<ApiRequest*>(target);
+        if (!promptRename(request->name, L"重命名接口", L"请输入新的接口名称：")) return;
+    } else {
+        auto* item = static_cast<ApiRequestCase*>(target);
+        if (!promptRename(item->name, L"重命名用例", L"请输入新的用例名称：")) return;
+        for (auto& tab : gTabs)
+            if (tab->requestCase == item) tab->caseSnapshot->name = item->name;
     }
+    // The existing row keeps its selection. Reselecting it would scroll back
+    // to an offscreen item after the sidebar restored the user's viewport.
+    refreshRenamedNode(target);
+    if (kind != NodeRef::Kind::Folder) refreshRequestTabs();
+    if (kind == NodeRef::Kind::Case) updateDirtyStatus();
+    else setSaveStatus(L"未保存");
+}
+// Capture the displayed editor once. A branch may own several open tabs,
+// and loading an intermediate selection would also scroll the sidebar.
+template<class Matches>
+void closeDeletedTabs(Matches matches) {
+    bool changed=false;
+    for(int i=(int)gTabs.size()-1;i>=0;--i){
+        if(!matches(*gTabs[(size_t)i]))continue;
+        if(!changed){commitCellEditor();saveEditor();captureView();changed=true;}
+        removeTabAt(i);
+    }
+    if(changed)refreshTabSelection(false);
+}
+
+void deleteConfirmedRequest(ApiRequest* request) {
+    auto* folder=findFolderForRequest(request);
+    if(!folder)return;
+    auto& requests=folder->requests;
+    auto pos=std::find_if(requests.begin(),requests.end(),[request](const auto& r){return r.get()==request;});
+    closeDeletedTabs([request](const TabState& tab){return tab.request==request;});
+    gExpandedRequests.erase(request->id);
+    gSidebar.removeBranch(request);
+    auto removed=std::move(*pos);
+    auto next=requests.erase(pos);
+    if(gTabs.empty()&&!requests.empty()){
+        if(next==requests.end())--next;
+        openRequest(next->get(),nullptr,false);
+    }
+    refreshSidebar();
+    setSaveStatus(L"未保存");
 }
 void deleteRequest(ApiRequest* request) {
     if(MessageBoxW(gWindow,(L"确定删除接口“"+toWide(request->name)+L"”吗？").c_str(),L"删除接口",MB_YESNO|MB_ICONWARNING)!=IDYES)return;
-    auto folder=findFolderForRequest(request);size_t requestIndex=0;if(folder)for(;requestIndex<folder->requests.size()&&folder->requests[requestIndex].get()!=request;++requestIndex){}
-    for(int i=(int)gTabs.size()-1;i>=0;--i)if(gTabs[(size_t)i]->request==request)closeTab(i,false);
-    if(folder)folder->requests.erase(std::remove_if(folder->requests.begin(),folder->requests.end(),[&](auto& p){return p.get()==request;}),folder->requests.end());
-    rebuildTree();if(gTabs.empty()&&folder&&!folder->requests.empty())openRequest(folder->requests[std::min(requestIndex,folder->requests.size()-1)].get());setSaveStatus(L"未保存");
+    deleteConfirmedRequest(request);
+}
+void deleteConfirmedCase(ApiRequest* request, ApiRequestCase* requestCase) {
+    closeDeletedTabs([requestCase](const TabState& tab){return tab.requestCase==requestCase;});
+    RemovedCases removed;
+    detachCase(*request, requestCase, removed);
+    refreshSidebar();
+    setSaveStatus(L"未保存");
 }
 void deleteCase(ApiRequest* request,ApiRequestCase* requestCase) {
     if(!request||!requestCase)return;
     if(MessageBoxW(gWindow,(L"确定删除用例“"+toWide(requestCase->name)+L"”吗？").c_str(),L"删除用例",MB_YESNO|MB_ICONWARNING)!=IDYES)return;
-    for(int i=(int)gTabs.size()-1;i>=0;--i)if(gTabs[(size_t)i]->requestCase==requestCase)closeTab(i,false);
-    request->cases.erase(std::remove_if(request->cases.begin(),request->cases.end(),[&](auto& item){return item.get()==requestCase;}),request->cases.end());
-    rebuildTree();setSaveStatus(L"未保存");
+    deleteConfirmedCase(request,requestCase);
 }
-void closeFolderTabs(ApiFolder& folder){for(auto& r:folder.requests)for(int i=(int)gTabs.size()-1;i>=0;--i)if(gTabs[(size_t)i]->request==r.get())closeTab(i,false);for(auto& c:folder.children)closeFolderTabs(*c);}
+void deleteConfirmedFolder(ApiFolder* folder) {
+    ApiFolder* parent=nullptr;
+    auto detach=[&](const auto& self,auto& siblings,ApiFolder* owner)->std::unique_ptr<ApiFolder>{
+        for(auto it=siblings.begin();it!=siblings.end();++it){
+            if(it->get()==folder){
+                parent=owner;
+                auto removed=std::move(*it);
+                siblings.erase(it);
+                return removed;
+            }
+            if(auto removed=self(self,(*it)->children,it->get()))return removed;
+        }
+        return {};
+    };
+    auto removed=detach(detach,gData.folders,nullptr);
+    if(!removed)return;
+    std::unordered_set<ApiRequest*> requests;
+    auto collect=[&](const auto& self,ApiFolder& branch)->void{
+        if(gSelectedFolder==&branch)gSelectedFolder=parent;
+        for(auto& request:branch.requests){
+            requests.insert(request.get());
+            gExpandedRequests.erase(request->id);
+        }
+        for(auto& child:branch.children)self(self,*child);
+    };
+    collect(collect,*removed);
+    closeDeletedTabs([&](const TabState& tab){return requests.count(tab.request)!=0;});
+    gSidebar.removeBranch(folder);
+    if(gData.folders.empty())createFolder(nullptr,L"默认目录");
+    else {
+        if(!gSelectedFolder)gSelectedFolder=gData.folders.front().get();
+        refreshSidebar();
+    }
+    setSaveStatus(L"未保存");
+}
 void deleteFolder(ApiFolder* folder) {
     size_t requestCount=0;std::function<void(ApiFolder&)> count=[&](ApiFolder& item){requestCount+=item.requests.size();for(auto& child:item.children)count(*child);};count(*folder);
     wstring message=requestCount?L"目录“"+toWide(folder->name)+L"”及其子目录中包含 "+std::to_wstring(requestCount)+L" 个接口，删除后接口也会一并删除。是否继续？":L"确定删除目录“"+toWide(folder->name)+L"”吗？";
-    if(MessageBoxW(gWindow,message.c_str(),L"删除目录",MB_YESNO|MB_ICONWARNING)!=IDYES)return;closeFolderTabs(*folder);
-    std::function<bool(std::vector<std::unique_ptr<ApiFolder>>&)> remove=[&](auto& list){auto it=std::find_if(list.begin(),list.end(),[&](auto& p){return p.get()==folder;});if(it!=list.end()){list.erase(it);return true;}for(auto& f:list)if(remove(f->children))return true;return false;};remove(gData.folders);gSelectedFolder=nullptr;
-    if(gData.folders.empty()){auto replacement=std::make_unique<ApiFolder>();replacement->id=newId();replacement->name="默认目录";gSelectedFolder=replacement.get();gData.folders.push_back(std::move(replacement));}
-    if(!gSelectedFolder)gSelectedFolder=gData.folders.front().get();rebuildTree();selectTreeValue(NodeRef::Kind::Folder,gSelectedFolder);setSaveStatus(L"未保存");
+    if(MessageBoxW(gWindow,message.c_str(),L"删除目录",MB_YESNO|MB_ICONWARNING)!=IDYES)return;
+    deleteConfirmedFolder(folder);
 }
 void duplicateRequest(ApiRequest* request) {
     // A background save may be replacing this request's response readers.
@@ -2708,13 +2881,18 @@ void duplicateRequest(ApiRequest* request) {
         syncBodyDraft(*tab, !gRichEditModule);
     auto folder=findFolderForRequest(request);if(!folder)return;auto copy=cloneRequest(*request);
     ApiRequest* pointer=copy.get();auto position=std::find_if(folder->requests.begin(),folder->requests.end(),[&](const auto& item){return item.get()==request;});
-    folder->requests.insert(position==folder->requests.end()?folder->requests.end():position+1,std::move(copy));rebuildTree();openRequest(pointer);setSaveStatus(L"未保存");
+    if(position!=folder->requests.end())++position;
+    auto* before=position==folder->requests.end()?nullptr:position->get();
+    folder->requests.insert(position,std::move(copy));
+    showInsertedRequest(*folder,*pointer,before);
 }
 void duplicateSelectedTab() {
     commitCellEditor();saveEditor();auto tab=selectedTab();if(!tab)return;
     if(!tab->caseSnapshot){duplicateRequest(tab->request);return;}
     auto folder=findFolderForRequest(tab->request);if(!folder)return;auto copy=cloneRequest(*tab->caseSnapshot);ApiRequest* pointer=copy.get();
-    folder->requests.insert(folder->requests.begin(),std::move(copy));rebuildTree();openRequest(pointer);setSaveStatus(L"未保存");
+    auto* before=folder->requests.front().get();
+    folder->requests.insert(folder->requests.begin(),std::move(copy));
+    showInsertedRequest(*folder,*pointer,before);
 }
 bool hasMoveDestination(const AppData& data) {
     // A request already has one parent. Any second folder is a valid target.
@@ -2735,7 +2913,11 @@ void moveRequestDirect(ApiRequest* request,ApiFolder* target) {
     ApiFolder* source=findFolderForRequest(request);if(!source||!target||source==target)return;
     std::unique_ptr<ApiRequest> moving;
     for(auto it=source->requests.begin();it!=source->requests.end();++it)if(it->get()==request){moving=std::move(*it);source->requests.erase(it);break;}
-    if(!moving)return;target->requests.push_back(std::move(moving));gSelectedFolder=target;rebuildTree();openRequest(request);setSaveStatus(L"未保存");
+    if(!moving)return;
+    gSidebar.removeBranch(request);
+    target->requests.push_back(std::move(moving));
+    gSelectedFolder=target;
+    showInsertedRequest(*target,*request);
 }
 
 void moveRequest(ApiRequest* request) {
@@ -3467,11 +3649,13 @@ void saveCaseDraft(const std::shared_ptr<TabState>& tab,const wstring& name,std:
     auto* draft=saved.get();
     const auto previousSaveError=tab->saveError;
     tab->request->cases.push_back(std::move(saved));
-    if (!saveSelection(std::move(selection), false, TreeUpdate::Rebuild)) {
+    gSidebar.appendCase(*tab->request, *draft);
+    if (!saveSelection(std::move(selection), false)) {
         // Keep the failed transaction editable. Save retries the same ID,
         // and the normal discard path removes this unsaved case.
         auto error=std::exchange(tab->saveError,previousSaveError);
-        openRequest(tab->request,draft);
+        openRequest(tab->request,draft,false);
+        selectTreeTab(selectedTab(), TreeScroll::KeepPosition);
         selectedTab()->saveError=std::move(error);
         refreshValidation(*selectedTab());
         updateDirtyStatus();
@@ -4172,7 +4356,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         case IDC_URL_HOST:if(notification==BN_CLICKED)showEnvironmentMenu(true);break;
         case IDC_ENVIRONMENT:if(notification==BN_CLICKED)showEnvironmentMenu();break;
         case IDC_ENVIRONMENT_MENU:if(notification==BN_CLICKED)openEnvironmentPage(false);break;
-        case IDC_SAVE:if(notification==BN_CLICKED)saveNow(true,TreeUpdate::Repaint,true);break;
+        case IDC_SAVE:if(notification==BN_CLICKED)saveNow(true,true);break;
         case IDC_METHOD:if(notification==CBN_SELCHANGE&&!gLoadingEditor)selectRequestMethod(selectedComboText(gMethod).c_str());break;
         case IDC_SEND:sendCurrent();break;case IDC_CANCEL:cancelCurrent();break;
         case IDC_BODY_TYPE:if(notification==CBN_SELCHANGE&&!gLoadingEditor){saveEditor(false);auto tab=selectedTab();if(tab){auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;int selected=(int)SendMessageW(gBodyType,CB_GETCURSEL,0,0);const char* types[]={"None","JSON","Form URL Encoded","Multipart Form Data","Raw"};if(selected>=0&&selected<5)request.bodyType=types[selected];}scheduleJsonRecheck();updateBodyAppearance();showEditorPage();scheduleSave();}break;
@@ -4202,7 +4386,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             }
             break;
         case IDM_FOLDER_IMPORT:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)importOpenApi((ApiFolder*)gTreeSelection->value);break;
-        case IDM_FOLDER_RENAME:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)renameFolder((ApiFolder*)gTreeSelection->value);break;
+        case IDM_FOLDER_RENAME:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)renameSelection();break;
         case IDM_REQUEST_RENAME:renameSelection();break;
         case IDM_FOLDER_DELETE:if(gTreeSelection&&gTreeSelection->kind==NodeRef::Kind::Folder)deleteFolder((ApiFolder*)gTreeSelection->value);break;
         case IDM_REQUEST_OPEN:
@@ -4278,7 +4462,10 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         }break;
     case WM_LBUTTONUP:
         if(gResizeSidebar||gResizePanels){RECT client{};GetClientRect(h,&client);if(gResizeSidebar)gData.sidebarWidth=std::clamp(dip((int)(short)LOWORD(l)),180,std::max(180,std::min(420,dip((int)client.right)-660)));if(gResizePanels){int editorTop=REQUEST_EDITOR_TOP;gData.requestPanelHeightManual=true;gData.requestPanelHeight=std::clamp(dip((int)(short)HIWORD(l))-editorTop,180,std::max(200,dip((int)client.bottom)-350));}gResizeSidebar=gResizePanels=false;ReleaseCapture();layout((int)client.right,(int)client.bottom);RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);setSaveStatus(L"未保存");SetCursor(LoadCursorW(nullptr,IDC_ARROW));return 0;}
-        if(gDragRequest){ReleaseCapture();TreeView_SelectDropTarget(gTree,nullptr);auto request=gDragRequest;auto target=gDragTarget;gDragRequest=nullptr;gDragTarget=nullptr;gDragHover=nullptr;if(target)moveRequestDirect(request,target);return 0;}break;
+        if(gDragRequest){auto request=gDragRequest;auto target=gDragTarget;endTreeDrag();if(target)moveRequestDirect(request,target);return 0;}break;
+    case WM_CAPTURECHANGED:
+        if(gDragRequest)endTreeDrag();
+        break;
     case WM_LBUTTONDOWN: {
         if (!workspaceReady()) return 0;
         POINT point{dip((short)LOWORD(l)),dip((short)HIWORD(l))};RECT client{};GetClientRect(h,&client);client.right=dip(client.right);client.bottom=dip(client.bottom);
@@ -4439,7 +4626,8 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             refreshRequestTabs();
             const auto current = selectedTab();
             if (current && !current->requestCase && imported.requests.count(current->request->id)) loadEditor();
-            if (!saveSelection(std::move(imported), false, TreeUpdate::Rebuild)) return 0;
+            gSidebar.mergeImport(*target, imported.requests);
+            if (!saveSelection(std::move(imported), false)) return 0;
         }
         wstring result=L"导入完成。\r\n新增："+std::to_wstring(summary.added)+L"\r\n覆盖："+std::to_wstring(summary.overwritten)+L"\r\n跳过冲突："+std::to_wstring(summary.skipped)+L"\r\n无法导入："+std::to_wstring(summary.skippedOperations);
         MessageBoxW(gWindow,result.c_str(),L"导入 OpenAPI/Swagger",MB_OK|MB_ICONINFORMATION);return 0;
