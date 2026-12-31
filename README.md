@@ -18,7 +18,7 @@
 
 ## FeatherApi vs Postman
 
-**测试环境**　Windows 11 x64 · Intel Core i5-13600KF · 免登录，单个空白 GET 请求 · 5 轮热启动取中位数 · 静置 10 秒测内存
+Windows 11 x64 · i5-13600KF · 免登录空白 GET · 5 次热启动中位数 · 空闲 10 秒
 
 ![FeatherApi 3.5.10 与 Postman 12.42.3 对比，下载 1.32 与 210.71 MiB，空闲内存 18.8 与 403.3 MiB，窗口出现 102 与 671 ms，发送按钮可见 365 与 2408 ms，进程 1 与 5 个，编辑页签 3 与 7 个](docs/images/benchmark-zh.svg)
 

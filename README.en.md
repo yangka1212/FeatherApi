@@ -18,7 +18,7 @@
 
 ## FeatherApi vs Postman
 
-**Test setup** · Windows 11 x64 · Intel Core i5-13600KF · Signed out, one blank GET request · Median of 5 warm starts · Memory after 10 seconds idle
+Windows 11 x64 · i5-13600KF · Blank GET, signed out · Median of 5 warm starts · 10 s idle
 
 ![FeatherApi 3.5.10 vs Postman 12.42.3. Download 1.32 vs 210.71 MiB, idle memory 18.8 vs 403.3 MiB, window visible after 102 vs 671 ms, Send visible after 365 vs 2408 ms, 1 vs 5 processes, 3 vs 7 editor tabs](docs/images/benchmark-en.svg)
 
