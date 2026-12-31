@@ -20,7 +20,7 @@
 
 Windows 11 x64 · i5-13600KF · 免登录空白 GET · 5 次热启动中位数 · 空闲 10 秒
 
-![FeatherApi 3.5.10 与 Postman 12.42.3 对比，下载 1.32 与 210.71 MiB，空闲内存 18.8 与 403.3 MiB，启动耗时 365 与 2408 ms](docs/images/benchmark-core-zh.svg)
+![FeatherApi 3.5.10 与 Postman 12.42.3 对比，启动速度约为 Postman 的 6.6 倍，下载 1.32 与 210.71 MiB，空闲内存 18.8 与 403.3 MiB，启动耗时 365 与 2408 ms](docs/images/benchmark-core-zh.svg?v=3)
 
 ## 下载与开发
 

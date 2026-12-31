@@ -20,7 +20,7 @@
 
 Windows 11 x64 · i5-13600KF · Blank GET, signed out · Median of 5 warm starts · 10 s idle
 
-![FeatherApi 3.5.10 vs Postman 12.42.3. Download 1.32 vs 210.71 MiB, idle memory 18.8 vs 403.3 MiB, startup time 365 vs 2408 ms](docs/images/benchmark-core-en.svg)
+![FeatherApi 3.5.10 vs Postman 12.42.3. FeatherApi starts in about one sixth of the time (6.6× speedup). Download 1.32 vs 210.71 MiB, idle memory 18.8 vs 403.3 MiB, startup time 365 vs 2408 ms](docs/images/benchmark-core-en.svg?v=3)
 
 ## Downloads and development
 
