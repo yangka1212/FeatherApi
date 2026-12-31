@@ -2500,11 +2500,9 @@ void loadEditor() {
     gBodyShowsNuls=false;
     setVisible(gBody,false);
     if (!active) setText(gBody,L"");
-    for(HWND control:{gRequestTabs,gMethod,gUrlFrame,gUrlHost,gUrl,gSave,gSaveMore,gSend,gCancel,gEditorTabs,gSummary,gResponseTabs})EnableWindow(control,active);
+    for(HWND control:{gRequestTabs,gMethod,gUrlFrame,gUrlHost,gUrl,gSend,gCancel,gEditorTabs,gSummary,gResponseTabs})EnableWindow(control,active);
     setVisible(gEmptyTitle,!active);setVisible(gEmptyHelp,!active);setVisible(gEmptyNewRequest,!active);
-    for(HWND control:{gMethod,gUrlFrame,gUrlHost,gUrl,gSaveMore,gEditorTabs,gKvList,gBodyType,gFormat,gCompress,gValidation,gSummary,gResponseTabs,gResponseBody,gResponseHeaders,gBodyNone,gResponseMode,gResponseModeDivider,gResponseFind})setVisible(control,active);
-    EnableWindow(gSave,workspaceReady());setVisible(gSave,true);
-    EnableWindow(gSaveMore,workspaceReady());setVisible(gSaveMore,workspaceReady());
+    for(HWND control:{gMethod,gUrlFrame,gUrlHost,gUrl,gEditorTabs,gKvList,gBodyType,gFormat,gCompress,gValidation,gSummary,gResponseTabs,gResponseBody,gResponseHeaders,gBodyNone,gResponseMode,gResponseModeDivider,gResponseFind})setVisible(control,active);
     if (textOf(gSave) == L"已保存") {
         KillTimer(gWindow, SAVE_FEEDBACK_TIMER);
         setText(gSave, L"保存");
@@ -3866,7 +3864,11 @@ void layout(int width,int height,int previousPanelHeight) {
         // A moving response surface must paint at its new origin. The request
         // editors only change height, so their already visible rows can stay.
         if(control==gTree||(panelDrag&&control!=gKvList&&control!=gBody))flags|=SWP_NOCOPYBITS;
-        if(deferred)deferred=DeferWindowPos(deferred,control,nullptr,px(x),px(y),px(w),px(h),flags);
+        // Round a shared edge only once so joined controls meet at fractional DPI.
+        const int left=px(x);
+        const bool joined=control==gSave||control==gEnvironment||control==gMethod;
+        const int widthPx=joined?px(x+w)-left:px(w);
+        if(deferred)deferred=DeferWindowPos(deferred,control,nullptr,left,px(y),widthPx,px(h),flags);
     };
     int sidebar=std::clamp(gData.sidebarWidth,180,std::max(180,std::min(420,width-660)));int workspaceX=sidebar;int workspaceW=width-workspaceX;
     int contentX=workspaceX+CONTENT_INSET;int contentW=workspaceW-CONTENT_INSET*2;
@@ -3972,6 +3974,13 @@ void layout(int width,int height,int previousPanelHeight) {
     }
 }
 
+void setWorkspaceSaveEnabled(bool ready) {
+    // WM_ENABLE can paint Save synchronously. Its right edge depends on the dropdown's visibility.
+    setVisible(gSaveMore,ready);
+    EnableWindow(gSaveMore,ready);
+    EnableWindow(gSave,ready);
+}
+
 void applyWorkspace(WorkspaceRead read) {
     if (!read.restoreFailed) gWorkspaceLoad=read.state;
     const bool ready=workspaceReady();
@@ -3980,6 +3989,7 @@ void applyWorkspace(WorkspaceRead read) {
         gSavedContent=std::move(read.baseline);
     }
     gEnvironmentsReady=ready && read.environmentsReady;
+    setWorkspaceSaveEnabled(ready);
     EnableWindow(gEnvironment,gEnvironmentsReady);EnableWindow(gEnvironmentMenu,gEnvironmentsReady);
     EnableWindow(gAddFolder,ready);EnableWindow(gTree,ready);EnableWindow(gSearch,ready);
     setText(gEmptyTitle,ready?L"还没有打开接口":L"工作区未载入");
@@ -4015,6 +4025,7 @@ void loadWorkspace(bool restore=false) {
     // Only startup and the protected empty state can start a session read.
     // The worker owns a separate model until all its baselines are ready.
     if (gWorkspaceRead.running() || workspaceReady()) return;
+    setWorkspaceSaveEnabled(false);
     for (HWND control : {gEnvironment,gEnvironmentMenu,gAddFolder,gTree,gSearch,gEmptyNewRequest})
         EnableWindow(control,FALSE);
     setText(gEmptyTitle,restore?L"正在恢复工作区…":L"正在读取工作区…");

@@ -600,7 +600,7 @@ static void runRequestToolbarTests(ApiRequest* request) {
           "returning to the original host after clearing and retyping restores its scheme and port");
     setText(gUrl,address);
     const DWORD selectedStart=10,selectedEnd=24;
-    for(UINT dpi:{96u,144u,192u}){
+    for(UINT dpi:{96u,120u,144u,168u,192u}){
         auto beforeResize=textOf(gUrl);SendMessageW(gUrl,EM_SETSEL,selectedStart,selectedEnd);
         gData.sidebarWidth=420;RECT proposed{0,0,MulDiv(980,(int)dpi,96),MulDiv(640,(int)dpi,96)};
         SendMessageW(gWindow,WM_DPICHANGED,MAKEWPARAM(dpi,dpi),(LPARAM)&proposed);
@@ -631,6 +631,9 @@ static void runRequestToolbarTests(ApiRequest* request) {
             bool right=button==gEnvironmentMenu||button==gSaveMore;
             int cy=r.bottom/2;
             if(right)check(GetPixel(dc,0,cy)==COLOR_BORDER,"split button has an inset divider");
+            if(button==gSave)check(GetPixel(dc,r.right-1,0)==COLOR_TOOLBAR_BORDER &&
+                                   GetPixel(dc,r.right-1,cy)==COLOR_WHITE,
+                                   "Save joins its dropdown without an inner rounded edge");
             int corner=right?r.right-1:0;
             check(GetPixel(dc,corner,0)==RGB(255,255,255),"split button outer corner blends into toolbar");
             if(button==gEnvironment||button==gSaveMore){
@@ -2675,6 +2678,14 @@ static void runControllerTests() {
     gServices.saveChanges={};
     closeChoice=IDNO;SendMessageW(gWindow,WM_CLOSE,0,0);check(!IsWindow(gWindow),"explicit discard exits");
 }
+static LRESULT CALLBACK observeSaveEnable(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR) {
+    // The native button can draw synchronously during WM_ENABLE, before the next WM_PAINT.
+    if(message==WM_ENABLE && w)
+        check((GetWindowLongPtrW(gSaveMore,GWL_STYLE)&WS_VISIBLE)!=0,
+              "Save has its dropdown before the enabled button can paint");
+    return DefSubclassProc(h,message,w,l);
+}
+
 static void testWorkspaceWindow(const string& mode, HWND window) {
     check(!workspaceReady()&&!IsWindowEnabled(gSave)&&!IsWindowEnabled(gAddFolder)&&
           !IsWindowEnabled(gEnvironment)&&!IsWindowEnabled(gEnvironmentMenu)&&
@@ -2766,6 +2777,7 @@ int main(int argc,char** argv) {
     WNDCLASSW wc{};wc.hInstance=gInstance;wc.lpfnWndProc=windowProc;wc.lpszClassName=L"FeatherApiControllerTests";RegisterClassW(&wc);
     HWND window=CreateWindowW(wc.lpszClassName,L"FeatherApi tests",WS_OVERLAPPEDWINDOW,0,0,1280,820,nullptr,nullptr,gInstance,nullptr);
     check(window!=nullptr,"test window creates with isolated data");
+    if(window)SetWindowSubclass(gSave,observeSaveEnable,74,0);
     if(window && (mode=="--test" || mode=="--loading")){
         SetWindowSubclass(gBody, observeEditorWrites, 72, (DWORD_PTR)&startupBodyWrites);
         SendMessageW(window,WM_COMMAND,MAKEWPARAM(IDC_EMPTY_NEW_REQUEST,BN_CLICKED),0);
