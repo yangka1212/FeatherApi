@@ -567,6 +567,16 @@ def check_loaded_ui(native: Native, window: Win32Window, shot: Screenshot,
     color_near(shot.pixel(client.left + dpi_scale(dpi, 3),
                           client.top + dpi_scale(dpi, 100)),
                (247, 248, 250), "侧栏背景")
+    # Shrinking a window can leave only the old top edge of an owner-drawn
+    # frame. Compare the straight sides away from corners and overlapping edits.
+    for key, title in (("search_frame", "搜索框"), ("url_frame", "地址栏")):
+        frame = rects[key]
+        top = shot.pixel(frame.right - dpi_scale(dpi, 12), frame.top)
+        color_near(shot.pixel(frame.right - 1, frame.top + dpi_scale(dpi, 7)),
+                   top, f"{title}右边框")
+    color_near(shot.pixel(rects["method"].left - dpi_scale(dpi, 4),
+                          rects["method"].top + dpi_scale(dpi, 10)),
+               (255, 255, 255), "侧栏与请求栏之间的留白", tolerance=2)
     color_near(shot.pixel(rects["send"].left + dpi_scale(dpi, 8),
                           (rects["send"].top + rects["send"].bottom) // 2),
                (37, 99, 235), "发送按钮品牌蓝")

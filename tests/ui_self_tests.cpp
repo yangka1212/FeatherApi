@@ -131,6 +131,34 @@ static void finish(const std::shared_ptr<TabState>& tab,bool success,bool cancel
 static RECT boundsInWindow(HWND control) {
     RECT bounds{};GetWindowRect(control,&bounds);MapWindowPoints(nullptr,gWindow,(POINT*)&bounds,2);return bounds;
 }
+static void checkSidebarLayout() {
+    const RECT frame=boundsInWindow(gSearchFrame),edit=boundsInWindow(gSearch);
+    const RECT add=boundsInWindow(gAddFolder),environment=boundsInWindow(gEnvironment);
+    check(frame.top==environment.top&&frame.bottom==environment.bottom&&
+          add.top==frame.top&&add.bottom==frame.bottom&&add.left>frame.right&&
+          edit.left>=frame.left+px(24)&&edit.right<frame.right&&edit.top>frame.top&&edit.bottom<frame.bottom&&
+          edit.bottom-edit.top>=fontTextHeight(gSearch,gUiFont),
+          "sidebar actions align with the toolbar and the search text fits next to its icon");
+
+    HDC dc=GetDC(gTree);
+    auto oldFont=SelectObject(dc,gTreeMethodFont);
+    const int x=px(40);
+    const RECT label{x,0,px(300),px(TREE_ROW_HEIGHT)};
+    const int center=treeChevronX(x);
+    check(center+px(4)<x&&treeChevronContains(x,center-px(4))&&treeChevronContains(x,center+px(4))&&
+          !treeChevronContains(x,x),"the full chevron is clickable without covering the method text");
+    bool fits=true;
+    for(const auto method:{L"GET",L"POST",L"PUT",L"PATCH",L"DELETE",L"HEAD",L"OPTIONS"}){
+        SIZE text{};
+        GetTextExtentPoint32W(dc,method,(int)wcslen(method),&text);
+        const auto methodRect=treeMethodRect(label,text.cx);
+        fits&=methodRect.left==x&&methodRect.right==x+text.cx&&text.cy<=methodRect.bottom-methodRect.top;
+    }
+    check(treeMethodRect(label,px(200)).right==x+px(TREE_METHOD_MAX_WIDTH),
+          "unusually long methods leave room for the request name");
+    SelectObject(dc,oldFont);ReleaseDC(gTree,dc);
+    check(fits,"all HTTP methods share a left edge and use only their measured width");
+}
 static LRESULT CALLBACK observeRequestSelection(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR data) {
     if(message==WM_NOTIFY){auto header=(NMHDR*)l;if(header->hwndFrom==gRequestTabs&&header->code==TCN_SELCHANGE)++*(int*)data;}
     return DefSubclassProc(h,message,w,l);
@@ -613,6 +641,7 @@ static void runRequestToolbarTests(ApiRequest* request) {
             for(size_t j=i+1;j<actions.size();++j){RECT overlap{};usable=usable&&!IntersectRect(&overlap,&rect,&actions[j]);}
         }
         checkButtonPainting();
+        checkSidebarLayout();
         RECT frame=boundsInWindow(gUrlFrame),url=boundsInWindow(gUrl),send=boundsInWindow(gSend),cancel=boundsInWindow(gCancel);
         RECT method=boundsInWindow(gMethod);
         check(method.right==frame.left&&method.top==frame.top&&method.bottom==frame.bottom,

@@ -62,7 +62,7 @@ FeatherApi stores the SQLite workspace in
 %LOCALAPPDATA%\FeatherApi-Win32\data.db
 ```
 
-Close older versions and back up the workspace folder before upgrading. Version 3.5.9 opens databases from versions 3.2.0 through 3.5.8 directly. If the folder contains only a legacy `data.json`, the app imports it and preserves the original. Subsequent changes to the database and the old JSON file do not sync.
+Close older versions and back up the workspace folder before upgrading. Version 3.5.10 opens databases from versions 3.2.0 through 3.5.9 directly. If the folder contains only a legacy `data.json`, the app imports it and preserves the original. Subsequent changes to the database and the old JSON file do not sync.
 
 Ctrl+S saves the current request or case and pending catalog changes. Other tabs keep their drafts. Ctrl+Shift+S saves all changes. Both shortcuts queue edits while a save is in progress. Edits made after the last shortcut remain unsaved. Saved response bodies load when you view them.
 

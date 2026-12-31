@@ -333,12 +333,6 @@ void reapRetiredTabs() {
 }
 int px(int value){return MulDiv(value,(int)gDpi,96);}
 int dip(int value){return MulDiv(value,96,(int)gDpi);}
-void updateSearchFormatting() {
-    if(!gSearch)return;
-    RECT client{};GetClientRect(gSearch,&client);HDC dc=GetDC(gSearch);auto oldFont=(HFONT)SelectObject(dc,gUiFont);TEXTMETRICW metrics{};GetTextMetricsW(dc,&metrics);SelectObject(dc,oldFont);ReleaseDC(gSearch,dc);
-    int clientRight=(int)client.right;int clientBottom=(int)client.bottom;int textHeight=(int)metrics.tmHeight+px(1);int top=std::max(0,(clientBottom-textHeight)/2);RECT formatting{px(28),top,std::max(px(29),clientRight-px(8)),std::min(clientBottom,top+textHeight)};
-    SendMessageW(gSearch,EM_SETRECTNP,0,(LPARAM)&formatting);InvalidateRect(gSearch,nullptr,TRUE);
-}
 void recreateFonts() {
     if(gUiFont)DeleteObject(gUiFont);if(gCodeFont)DeleteObject(gCodeFont);if(gTitleFont)DeleteObject(gTitleFont);if(gTreeFolderFont)DeleteObject(gTreeFolderFont);if(gTreeMethodFont)DeleteObject(gTreeMethodFont);if(gEntryTypeFont)DeleteObject(gEntryTypeFont);
     gUiFont=ui::drawing::createFont(BODY_FONT,gDpi);
@@ -444,103 +438,188 @@ void drawFocusRing(HDC dc,const RECT& rect,int diameter=FOCUS_DIAMETER,COLORREF 
     ui::drawing::focusRing(dc,rect,color,px(diameter),std::max(1,px(1)));
 }
 
-void drawFolderGlyph(HDC dc,RECT rect,bool open,bool module) {
-    COLORREF color=module?COLOR_ACCENT:COLOR_SECONDARY;
-    HBRUSH brush=CreateSolidBrush(color);HPEN pen=CreatePen(PS_SOLID,1,color);
-    auto oldBrush=(HBRUSH)SelectObject(dc,brush);auto oldPen=(HPEN)SelectObject(dc,pen);
-    if(module){
-        POINT points[]={{rect.left+px(7),rect.top},{rect.right,rect.top+px(4)},{rect.right,rect.bottom-px(4)},{rect.left+px(7),rect.bottom},{rect.left,rect.bottom-px(4)},{rect.left,rect.top+px(4)}};
-        Polygon(dc,points,6);
-        HPEN detail=CreatePen(PS_SOLID,1,COLOR_SIDEBAR);SelectObject(dc,detail);
-        MoveToEx(dc,rect.left+px(2),rect.top+px(5),nullptr);LineTo(dc,rect.left+px(7),rect.top+px(8));LineTo(dc,rect.right-px(2),rect.top+px(5));
-        MoveToEx(dc,rect.left+px(7),rect.top+px(8),nullptr);LineTo(dc,rect.left+px(7),rect.bottom-px(2));
-        SelectObject(dc,oldPen);DeleteObject(detail);oldPen=nullptr;
-    }else{
-        POINT folder[]={{rect.left,rect.top+px(3)},{rect.left+px(6),rect.top+px(3)},{rect.left+px(8),rect.top+px(5)},{rect.right,rect.top+px(5)},{rect.right-(open?px(2):0),rect.bottom},{rect.left,rect.bottom}};
-        Polygon(dc,folder,6);
-        if(open){
-            HBRUSH background=CreateSolidBrush(COLOR_SIDEBAR);SelectObject(dc,background);
-            POINT cut[]={{rect.left+px(2),rect.top+px(7)},{rect.right,rect.top+px(7)},{rect.right-px(3),rect.bottom},{rect.left,rect.bottom}};Polygon(dc,cut,4);
-            SelectObject(dc,brush);DeleteObject(background);
+COLORREF blendColor(COLORREF face,COLORREF ink,double coverage) {
+    auto blend=[&](int a,int b){return int(a+(b-a)*coverage+0.5);};
+    return RGB(blend(GetRValue(face),GetRValue(ink)),blend(GetGValue(face),GetGValue(ink)),blend(GetBValue(face),GetBValue(ink)));
+}
+
+// Mirror the strokes to keep both tips equally sharp at fractional DPI.
+void drawChevron(HDC dc,int cx,int cy,COLORREF ink,COLORREF face,bool right=false) {
+    const int half=px(4);
+    const double weight=1.4*gDpi/96.0;
+    for(int x=0;x<=half;++x){
+        double center=half*0.4-x*0.8;
+        for(int y=-half;y<=half;++y){
+            double coverage=std::clamp(std::min(y+0.5,center+weight/2)-std::max(y-0.5,center-weight/2),0.0,1.0);
+            if(coverage==0)continue;
+            COLORREF color=blendColor(face,ink,coverage);
+            if(right){SetPixelV(dc,cx+y,cy-x,color);SetPixelV(dc,cx+y,cy+x,color);}
+            else{SetPixelV(dc,cx-x,cy+y,color);SetPixelV(dc,cx+x,cy+y,color);}
         }
     }
-    if(oldPen)SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);DeleteObject(brush);
 }
 
-int treeItemDepth(HTREEITEM item) {
+void drawFolderGlyph(HDC dc,int left,int cy,bool open,bool module) {
+    auto point=[&](int x,int y){return POINT{left+px(x),cy+px(y)};};
+    auto oldBrush=SelectObject(dc,GetStockObject(DC_BRUSH));
+    if(module){
+        auto oldPen=SelectObject(dc,GetStockObject(NULL_PEN));
+        const POINT top[]={point(8,-8),point(16,-4),point(8,0),point(0,-4)};
+        const POINT side[]={point(0,-4),point(8,0),point(8,8),point(0,4)};
+        const POINT front[]={point(8,0),point(16,-4),point(16,4),point(8,8)};
+        SetDCBrushColor(dc,COLOR_TREE_MODULE_TOP);Polygon(dc,top,4);
+        SetDCBrushColor(dc,COLOR_TREE_MODULE_LEFT);Polygon(dc,side,4);
+        SetDCBrushColor(dc,COLOR_ACCENT);Polygon(dc,front,4);
+        SelectObject(dc,oldPen);
+    }else{
+        HPEN pen=CreatePen(PS_SOLID,px(1),open?COLOR_ACCENT:COLOR_TREE_MUTED);
+        auto oldPen=SelectObject(dc,pen);
+        SetDCBrushColor(dc,open?COLOR_SELECTED:COLOR_TREE_FOLDER_FACE);
+        const POINT folder[]={point(1,-5),point(2,-6),point(6,-6),point(8,-4),
+                              point(14,-4),point(15,-3),point(15,5),point(14,6),point(2,6),point(1,5)};
+        Polygon(dc,folder,10);
+        if(open){
+            const POINT flap[]={point(1,5),point(4,-1),point(17,-1),point(15,5),point(14,6),point(2,6)};
+            Polygon(dc,flap,6);
+        }
+        SelectObject(dc,oldPen);DeleteObject(pen);
+    }
+    SelectObject(dc,oldBrush);
+}
+
+// Use the same inset for painting and hit testing. Keep the name visible even
+// when a deeply nested row is displayed in the minimum-width sidebar.
+int treeItemContentLeft(HTREEITEM item,int width) {
     int depth=0;
     while((item=TreeView_GetParent(gTree,item))!=nullptr)++depth;
-    return depth;
+    const int indent=std::min(width/15,px(TREE_INDENT));
+    return std::min(px(22)+depth*indent,std::max(px(22),width-px(108)));
 }
 
-int treeItemContentLeft(HTREEITEM item) {
-    constexpr int contentLeft=26;
-    constexpr int levelIndent=20;
-    return px(contentLeft+treeItemDepth(item)*levelIndent);
+constexpr UINT TREE_LABEL_FLAGS=DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX;
+
+void drawTreeFolder(HDC dc,RECT label,const ApiFolder& folder,bool module,bool expanded,bool selected) {
+    drawFolderGlyph(dc,label.left,(label.top+label.bottom)/2,expanded,module);
+    label.left+=px(23);
+    const bool importing=gImporting&&folder.id==gImportFolderId;
+    if(importing||!module){
+        const wstring info=importing ? (gImportCancel?L"取消中":L"导入中")
+                                     : std::to_wstring(folder.requests.size());
+        SelectObject(dc,importing?gUiFont:gEntryTypeFont);
+        SIZE size{};GetTextExtentPoint32W(dc,info.c_str(),(int)info.size(),&size);
+        RECT trailing=label;
+        trailing.left=std::max(label.left,label.right-size.cx);
+        SetTextColor(dc,importing?COLOR_ACCENT:COLOR_TREE_MUTED);
+        DrawTextW(dc,info.c_str(),-1,&trailing,TREE_LABEL_FLAGS|DT_RIGHT);
+        label.right=trailing.left-px(8);
+    }
+    if(IsRectEmpty(&label))return;
+    SelectObject(dc,module?gTreeFolderFont:gUiFont);
+    SetTextColor(dc,selected?COLOR_ACCENT_PRESSED:(module?COLOR_PRIMARY:COLOR_TREE_FOLDER));
+    DrawTextW(dc,toWide(folder.name).c_str(),-1,&label,TREE_LABEL_FLAGS);
+}
+
+// Chevron and method origins depend only on depth, even on rows without cases.
+int treeChevronX(int contentLeft) {
+    return contentLeft-px(10);
+}
+
+bool treeChevronContains(int contentLeft,int x) {
+    const int center=treeChevronX(contentLeft);
+    return x>=center-px(9)&&x<center+px(9);
+}
+
+bool hitRequestChevron(HTREEITEM item,int x) {
+    if(!TreeView_GetChild(gTree,item))return false;
+    RECT client{};GetClientRect(gTree,&client);
+    return treeChevronContains(treeItemContentLeft(item,client.right),x);
+}
+
+RECT treeMethodRect(const RECT& label,int textWidth) {
+    return {label.left,label.top,label.left+std::min(textWidth,px(TREE_METHOD_MAX_WIDTH)),label.bottom};
+}
+
+void drawTreeRequestOrCase(HDC dc,RECT label,const NodeRef& ref,bool selected) {
+    const auto method=toWide(ref.ownerRequest->method);
+    SelectObject(dc,gTreeMethodFont);
+    SIZE methodSize{};GetTextExtentPoint32W(dc,method.c_str(),(int)method.size(),&methodSize);
+    RECT methodRect=treeMethodRect(label,methodSize.cx);
+    label.left=methodRect.right+px(TREE_METHOD_GAP);
+    if(ref.kind==NodeRef::Kind::Case){
+        const auto& requestCase=*(const ApiRequestCase*)ref.value;
+        const int cx=methodRect.right-px(5),cy=(label.top+label.bottom)/2,r=px(4);
+        const POINT diamond[]={{cx,cy-r},{cx+r,cy},{cx,cy+r},{cx-r,cy}};
+        SelectObject(dc,GetStockObject(NULL_PEN));SelectObject(dc,GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc,COLOR_CASE_MARKER);Polygon(dc,diamond,4);
+        SelectObject(dc,gUiFont);SetTextColor(dc,selected?COLOR_ACCENT_PRESSED:COLOR_TREE_FOLDER);
+        DrawTextW(dc,toWide(requestCase.name).c_str(),-1,&label,TREE_LABEL_FLAGS);
+        return;
+    }
+    SetTextColor(dc,methodStyle(method,false).text);
+    DrawTextW(dc,method.c_str(),-1,&methodRect,TREE_LABEL_FLAGS|DT_LEFT);
+
+    const auto name=toWide(ref.ownerRequest->name);
+    if(!ref.searchHint.empty()){
+        RECT hint=label;
+        if(label.right-label.left<px(100)){
+            label.bottom=hint.top=label.top+px(17);
+        }else{
+            SelectObject(dc,gUiFont);
+            SIZE size{};GetTextExtentPoint32W(dc,name.c_str(),(int)name.size(),&size);
+            label.right=label.left+std::min(size.cx,(hint.right-hint.left)/2);
+            hint.left=label.right+px(6);
+        }
+        SelectObject(dc,gEntryTypeFont);
+        SetTextColor(dc,COLOR_TREE_MUTED);
+        DrawTextW(dc,ref.searchHint.c_str(),-1,&hint,TREE_LABEL_FLAGS);
+    }
+    SelectObject(dc,gUiFont);
+    SetTextColor(dc,selected?COLOR_ACCENT_PRESSED:COLOR_PRIMARY);
+    DrawTextW(dc,name.c_str(),-1,&label,TREE_LABEL_FLAGS);
 }
 
 LRESULT drawTreeItem(const NMTVCUSTOMDRAW* draw) {
     if(draw->nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
     if(draw->nmcd.dwDrawStage!=CDDS_ITEMPREPAINT)return CDRF_DODEFAULT;
-    HTREEITEM item=(HTREEITEM)draw->nmcd.dwItemSpec;TVITEMW info{};info.mask=TVIF_PARAM|TVIF_STATE;info.stateMask=TVIS_EXPANDED;info.hItem=item;
-    if(!TreeView_GetItem(gTree,&info))return CDRF_DODEFAULT;
-    auto ref=(NodeRef*)info.lParam;if(!ref)return CDRF_DODEFAULT;
-    RECT itemRect{};if(!TreeView_GetItemRect(gTree,item,&itemRect,FALSE))return CDRF_DODEFAULT;
-    RECT client{};GetClientRect(gTree,&client);RECT paintRow{client.left,itemRect.top,client.right,itemRect.bottom};RECT row{px(2),itemRect.top+px(1),client.right-px(2),itemRect.bottom-px(1)};
-    // Keep the update-region clip installed by the tree view.  Clearing it
-    // here allowed a row repaint during live resize to draw outside the part
-    // Windows was currently updating, leaving copies of the rounded selection
-    // edge behind as the control grew and shrank.
-    int savedDc=SaveDC(draw->nmcd.hdc);IntersectClipRect(draw->nmcd.hdc,paintRow.left,paintRow.top,paintRow.right,paintRow.bottom);
-    bool folder=ref->kind==NodeRef::Kind::Folder;bool selected=(draw->nmcd.uItemState&CDIS_SELECTED)!=0;bool hot=(draw->nmcd.uItemState&CDIS_HOT)!=0;
-    FillRect(draw->nmcd.hdc,&paintRow,gSidebarBrush);
-    if(!folder&&(selected||hot)){
-        fillRoundRect(draw->nmcd.hdc,row,selected?COLOR_SELECTED:COLOR_HOVER,TREE_ITEM_DIAMETER);
-        if(selected){HBRUSH border=CreateSolidBrush(COLOR_SELECTED_BORDER);HRGN region=CreateRoundRectRgn(row.left,row.top,row.right,row.bottom,px(TREE_ITEM_DIAMETER),px(TREE_ITEM_DIAMETER));FrameRgn(draw->nmcd.hdc,region,border,1,1);DeleteObject(region);DeleteObject(border);}
-    }
-    SetBkMode(draw->nmcd.hdc,TRANSPARENT);int x=treeItemContentLeft(item);int center=(itemRect.top+itemRect.bottom)/2;
-    bool hasChildren=TreeView_GetChild(gTree,item)!=nullptr;
-    if(hasChildren){
-        POINT arrow[3];bool expanded=(info.state&TVIS_EXPANDED)!=0;
-        if(expanded){arrow[0]={x-px(15),center-px(3)};arrow[1]={x-px(7),center-px(3)};arrow[2]={x-px(11),center+px(2)};}
-        else{arrow[0]={x-px(13),center-px(4)};arrow[1]={x-px(8),center};arrow[2]={x-px(13),center+px(4)};}
-        HBRUSH arrowBrush=CreateSolidBrush(COLOR_SECONDARY);auto old=(HBRUSH)SelectObject(draw->nmcd.hdc,arrowBrush);Polygon(draw->nmcd.hdc,arrow,3);SelectObject(draw->nmcd.hdc,old);DeleteObject(arrowBrush);
-    }
-    RECT textRect{x,itemRect.top,client.right-px(10),itemRect.bottom};HFONT font=gUiFont;wstring text;
-    if(folder){
-        auto value=(ApiFolder*)ref->value;bool module=TreeView_GetParent(gTree,item)==nullptr;RECT glyph{textRect.left,center-px(7),textRect.left+px(15),center+px(7)};
-        drawFolderGlyph(draw->nmcd.hdc,glyph,(info.state&TVIS_EXPANDED)!=0,module);textRect.left+=px(21);font=gTreeFolderFont;text=toWide(value->name);
-        const bool importing=gImporting&&value->id==gImportFolderId;
-        if(importing){
-            const wchar_t* status=gImportCancel?L"正在取消…":L"正在导入…";
-            RECT badge=textRect;
-            badge.left=std::max(badge.left,badge.right-px(69));
-            SetTextColor(draw->nmcd.hdc,COLOR_ACCENT);
-            DrawTextW(draw->nmcd.hdc,status,-1,&badge,DT_SINGLELINE|DT_VCENTER|DT_RIGHT);
-            textRect.right=badge.left-px(4);
+    HTREEITEM item=(HTREEITEM)draw->nmcd.dwItemSpec;
+    const auto* ref=(const NodeRef*)draw->nmcd.lItemlParam;
+    RECT bounds{};
+    if(!ref||!TreeView_GetItemRect(gTree,item,&bounds,FALSE))return CDRF_DODEFAULT;
+    RECT client{};GetClientRect(gTree,&client);
+    RECT paintRow{client.left,bounds.top,client.right,bounds.bottom};
+    // Preserve the tree's update region during live resizing so a partial
+    // repaint cannot leave a copy of the previous selection edge behind.
+    HDC dc=draw->nmcd.hdc;
+    const int saved=SaveDC(dc);
+    IntersectClipRect(dc,paintRow.left,paintRow.top,paintRow.right,paintRow.bottom);
+    FillRect(dc,&paintRow,gSidebarBrush);
+    const bool selected=(draw->nmcd.uItemState&CDIS_SELECTED)!=0;
+    const bool hot=(draw->nmcd.uItemState&CDIS_HOT)!=0;
+    const COLORREF face=selected?COLOR_SELECTED:(hot?COLOR_HOVER:COLOR_SIDEBAR);
+    const int cy=(bounds.top+bounds.bottom)/2;
+    if(selected||hot){
+        RECT row{px(2),bounds.top+px(1),client.right-px(2),bounds.bottom-px(1)};
+        fillRoundRect(dc,row,face,TREE_ITEM_DIAMETER);
+        if(selected){
+            RECT bar{row.left,cy-px(8),row.left+px(3),cy+px(8)};
+            fillRoundRect(dc,bar,COLOR_ACCENT,3);
         }
-        auto old=(HFONT)SelectObject(draw->nmcd.hdc,font);SetTextColor(draw->nmcd.hdc,COLOR_PRIMARY);DrawTextW(draw->nmcd.hdc,text.c_str(),-1,&textRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_END_ELLIPSIS);
-        if(!module){SIZE nameSize{};GetTextExtentPoint32W(draw->nmcd.hdc,text.c_str(),(int)text.size(),&nameSize);RECT countRect=textRect;countRect.left=std::min(textRect.right,textRect.left+nameSize.cx+px(5));SelectObject(draw->nmcd.hdc,gUiFont);SetTextColor(draw->nmcd.hdc,COLOR_SECONDARY);wstring count=L"("+std::to_wstring(value->requests.size())+L")";DrawTextW(draw->nmcd.hdc,count.c_str(),-1,&countRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_END_ELLIPSIS);}
-        SelectObject(draw->nmcd.hdc,old);
-    }else if(ref->kind==NodeRef::Kind::Request){
-        auto request=(ApiRequest*)ref->value;wstring method=toWide(request->method);auto old=(HFONT)SelectObject(draw->nmcd.hdc,gTreeMethodFont);SetTextColor(draw->nmcd.hdc,COLOR_ACCENT);
-        RECT methodRect=textRect;DrawTextW(draw->nmcd.hdc,method.c_str(),-1,&methodRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_CALCRECT);methodRect.top=textRect.top;methodRect.bottom=textRect.bottom;DrawTextW(draw->nmcd.hdc,method.c_str(),-1,&methodRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT);
-        textRect.left=methodRect.right+px(10);SelectObject(draw->nmcd.hdc,gUiFont);
-        text=toWide(request->name);
-        if(!ref->searchHint.empty()){
-            SIZE size{};GetTextExtentPoint32W(draw->nmcd.hdc,text.c_str(),(int)text.size(),&size);
-            RECT hint=textRect;
-            textRect.right=textRect.left+std::min<LONG>(size.cx,(hint.right-hint.left)/2);
-            hint.left=textRect.right+px(6);
-            SetTextColor(draw->nmcd.hdc,COLOR_SECONDARY);
-            DrawTextW(draw->nmcd.hdc,ref->searchHint.c_str(),-1,&hint,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-        }
-        SetTextColor(draw->nmcd.hdc,COLOR_PRIMARY);DrawTextW(draw->nmcd.hdc,text.c_str(),-1,&textRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(draw->nmcd.hdc,old);
+    }
+    SetBkMode(dc,TRANSPARENT);
+    // A saved case lines up with its request title, after the method column.
+    const auto anchor=ref->kind==NodeRef::Kind::Case?TreeView_GetParent(gTree,item):item;
+    const int x=treeItemContentLeft(anchor,client.right);
+    const bool expanded=(TreeView_GetItemState(gTree,item,TVIS_EXPANDED)&TVIS_EXPANDED)!=0;
+    RECT label{x,bounds.top,client.right-px(8),bounds.bottom};
+    if(ref->kind==NodeRef::Kind::Folder){
+        drawTreeFolder(dc,label,*ref->ownerFolder,ref->parent==wstring::npos,expanded,selected);
     }else{
-        auto requestCase=(ApiRequestCase*)ref->value;SetTextColor(draw->nmcd.hdc,COLOR_CASE_MARKER);RECT diamond{textRect.left,center-px(4),textRect.left+px(8),center+px(4)};POINT points[]={{(diamond.left+diamond.right)/2,diamond.top},{diamond.right,(diamond.top+diamond.bottom)/2},{(diamond.left+diamond.right)/2,diamond.bottom},{diamond.left,(diamond.top+diamond.bottom)/2}};HBRUSH brush=CreateSolidBrush(COLOR_CASE_MARKER);auto oldBrush=(HBRUSH)SelectObject(draw->nmcd.hdc,brush);Polygon(draw->nmcd.hdc,points,4);SelectObject(draw->nmcd.hdc,oldBrush);DeleteObject(brush);
-        textRect.left+=px(18);auto old=(HFONT)SelectObject(draw->nmcd.hdc,gUiFont);SetTextColor(draw->nmcd.hdc,COLOR_PRIMARY);text=toWide(requestCase->name);DrawTextW(draw->nmcd.hdc,text.c_str(),-1,&textRect,DT_SINGLELINE|DT_VCENTER|DT_LEFT|DT_END_ELLIPSIS);SelectObject(draw->nmcd.hdc,old);
+        drawTreeRequestOrCase(dc,label,*ref,selected);
     }
-    RestoreDC(draw->nmcd.hdc,savedDc);return CDRF_SKIPDEFAULT;
+    if(TreeView_GetChild(gTree,item))
+        drawChevron(dc,treeChevronX(x),cy,selected?COLOR_ACCENT:COLOR_TREE_MUTED,face,!expanded);
+    RestoreDC(dc,saved);
+    return CDRF_SKIPDEFAULT;
 }
 
 void drawRequestSpinner(HDC dc,int x,int y,std::chrono::steady_clock::time_point started,
@@ -703,22 +782,6 @@ void drawRoundedSegment(HDC dc,RECT bounds,bool leftEnd,COLORREF fill,COLORREF b
     }
 }
 
-// Mirror the two strokes so both tips have identical coverage at fractional DPI.
-void drawDropdownChevron(HDC dc,int cx,int cy,COLORREF ink,COLORREF face) {
-    const int half=px(4);
-    const double weight=1.4*gDpi/96.0;
-    for(int x=0;x<=half;++x){
-        double center=cy+half*0.4-x*0.8;
-        for(int y=cy-half;y<=cy+half;++y){
-            double coverage=std::clamp(std::min(y+0.5,center+weight/2)-std::max(y-0.5,center-weight/2),0.0,1.0);
-            if(coverage==0)continue;
-            auto blend=[&](int a,int b){return int(a+(b-a)*coverage+0.5);};
-            COLORREF color=RGB(blend(GetRValue(face),GetRValue(ink)),blend(GetGValue(face),GetGValue(ink)),blend(GetBValue(face),GetBValue(ink)));
-            SetPixelV(dc,cx-x,y,color);SetPixelV(dc,cx+x,y,color);
-        }
-    }
-}
-
 void drawEnvironmentBadge(HDC dc,RECT badge,const wstring& label) {
     if(label.empty())return;
     fillRoundRect(dc,badge,COLOR_ENV_BADGE,SMALL_DIAMETER);
@@ -798,7 +861,7 @@ void drawRequestControl(const DRAWITEMSTRUCT* draw) {
         for(int offset:{-3,0,3}){MoveToEx(dc,cx-px(5),cy+px(offset),nullptr);LineTo(dc,cx+px(5),cy+px(offset));}
     }else if(environment||more){
         int cx=environment?rect.right-px(10):(rect.left+rect.right)/2;
-        drawDropdownChevron(dc,cx,cy,foreground,background);
+        drawChevron(dc,cx,cy,foreground,background);
     }else if(save){
         int cx=saveIconCenter;
         if(saved){MoveToEx(dc,cx-px(5),cy,nullptr);LineTo(dc,cx-px(1),cy+px(4));LineTo(dc,cx+px(6),cy-px(4));}
@@ -861,22 +924,31 @@ void drawButton(const DRAWITEMSTRUCT* draw) {
         return;
     }
     if(draw->CtlID==IDC_SEARCH_FRAME||draw->CtlID==IDC_ADD_FOLDER){
-        bool search=draw->CtlID==IDC_SEARCH_FRAME;
-        bool focused=GetFocus()==(search?gSearch:gAddFolder);
-        bool hot=!search&&gAddFolderHot;
-        bool pressed=!search&&(draw->itemState&ODS_SELECTED)!=0;
-        const auto colors=buttonColors(ButtonVariant::Secondary,{hot,pressed,false,focused});
+        const bool search=draw->CtlID==IDC_SEARCH_FRAME;
+        const bool focused=GetFocus()==(search?gSearch:gAddFolder);
+        const bool hot=!search&&gAddFolderHot;
+        const bool pressed=!search&&(draw->itemState&ODS_SELECTED)!=0;
+        const auto colors=buttonColors(ButtonVariant::Toolbar,{hot,pressed,false,focused});
         const RECT& rect=draw->rcItem;
-        FillRect(draw->hDC,&rect,gSidebarBrush);
-        ui::drawing::roundedRect(draw->hDC,rect,colors.fill,fieldBorder(focused,hot),
+        HDC dc=draw->hDC;
+        FillRect(dc,&rect,gSidebarBrush);
+        ui::drawing::roundedRect(dc,rect,colors.fill,fieldBorder(focused,hot,COLOR_TOOLBAR_BORDER),
                                  px(SEARCH_DIAMETER),px(1));
-        if(!search){
-            int cx=(rect.left+rect.right)/2,cy=(rect.top+rect.bottom)/2+(pressed?px(1):0);
-            HPEN glyph=CreatePen(PS_SOLID,px(1),COLOR_PRIMARY);auto oldPen=(HPEN)SelectObject(draw->hDC,glyph);
-            MoveToEx(draw->hDC,cx-px(5),cy,nullptr);LineTo(draw->hDC,cx+px(6),cy);
-            MoveToEx(draw->hDC,cx,cy-px(5),nullptr);LineTo(draw->hDC,cx,cy+px(6));
-            SelectObject(draw->hDC,oldPen);DeleteObject(glyph);
+        int cy=(rect.top+rect.bottom)/2+(pressed?px(1):0);
+        HPEN pen=CreatePen(PS_SOLID,px(1),hot||focused?COLOR_ACCENT:COLOR_TREE_MUTED);
+        auto oldPen=SelectObject(dc,pen);
+        if(search){
+            auto oldBrush=SelectObject(dc,GetStockObject(NULL_BRUSH));
+            int cx=rect.left+px(15);
+            Ellipse(dc,cx-px(5),cy-px(6),cx+px(5),cy+px(4));
+            MoveToEx(dc,cx+px(3),cy+px(2),nullptr);LineTo(dc,cx+px(7),cy+px(6));
+            SelectObject(dc,oldBrush);
+        }else{
+            int cx=(rect.left+rect.right)/2;
+            MoveToEx(dc,cx-px(6),cy,nullptr);LineTo(dc,cx+px(6)+1,cy);
+            MoveToEx(dc,cx,cy-px(6),nullptr);LineTo(dc,cx,cy+px(6)+1);
         }
+        SelectObject(dc,oldPen);DeleteObject(pen);
         return;
     }
     if(draw->CtlID==IDC_URL_HOST){
@@ -1911,6 +1983,13 @@ void syncBodyDraft(TabState& tab, bool forceRead = false) {
     request.body = toUtf8(text);
     tab.bodyPending = false;
 }
+void refreshMethodLabels(const TabState& tab) {
+    if(!tab.requestCase){
+        if(!gRenderedSearch.empty())gSidebar.markEdited(tab.request);
+        InvalidateRect(gTree,nullptr,FALSE);
+    }
+    refreshRequestTabs();
+}
 void saveEditor(bool updateBodyType=true) {
     if(gLoadingEditor)return;auto tab=selectedTab();if(!tab)return;auto& r=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
     string previousMethod=r.method;wstring method=trimWide(textOf(gMethod));if(!method.empty())r.method=toUtf8(method);
@@ -1934,10 +2013,7 @@ void saveEditor(bool updateBodyType=true) {
         if(heightChanged){RECT client{};GetClientRect(gWindow,&client);layout(client.right,client.bottom);}
     }}
     else if(gEditorPage==1)r.headers=readEntryList(gKvList);else if(gEditorPage==2&&(r.bodyType=="Form URL Encoded"||r.bodyType=="Multipart Form Data"))r.formFields=readEntryList(gKvList);
-    if (previousMethod != r.method) {
-        if (!gRenderedSearch.empty() && !tab->requestCase) gSidebar.markEdited(&r);
-        refreshRequestTabs();
-    }
+    if(previousMethod!=r.method)refreshMethodLabels(*tab);
 }
 void includeTab(SaveSelection& selection, const TabState& tab) {
     if (tab.requestCase) selection.cases.insert(tab.requestCase->id);
@@ -3849,11 +3925,6 @@ LRESULT CALLBACK searchProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR,DWORD
     }
     LRESULT result=DefSubclassProc(h,message,w,l);
     if(message==WM_SETFOCUS||message==WM_KILLFOCUS)InvalidateRect(gSearchFrame,nullptr,FALSE);
-    if(message==WM_PAINT){
-        HDC dc=GetDC(h);HPEN pen=CreatePen(PS_SOLID,px(1),COLOR_SECONDARY);auto oldPen=(HPEN)SelectObject(dc,pen);auto oldBrush=(HBRUSH)SelectObject(dc,GetStockObject(NULL_BRUSH));
-        RECT client{};GetClientRect(h,&client);int centerY=client.bottom/2;Ellipse(dc,px(9),centerY-px(5),px(19),centerY+px(5));MoveToEx(dc,px(17),centerY+px(3),nullptr);LineTo(dc,px(22),centerY+px(8));
-        SelectObject(dc,oldBrush);SelectObject(dc,oldPen);DeleteObject(pen);ReleaseDC(h,dc);
-    }
     return result;
 }
 LRESULT CALLBACK searchFrameProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR) {
@@ -3878,8 +3949,7 @@ void selectRequestMethod(const wchar_t* method) {
     auto& request=tab->caseSnapshot?*tab->caseSnapshot:*tab->request;
     string chosen=toUtf8(method);if(request.method==chosen)return;
     request.method=chosen;selectComboText(gMethod,method);
-    if (!gRenderedSearch.empty() && !tab->requestCase) gSidebar.markEdited(&request);
-    refreshRequestTabs();scheduleSave();InvalidateRect(gMethod,nullptr,TRUE);
+    refreshMethodLabels(*tab);scheduleSave();InvalidateRect(gMethod,nullptr,TRUE);
 }
 LRESULT CALLBACK requestToolbarButtonProc(HWND h,UINT message,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR) {
     if(message==WM_ERASEBKGND&&(h==gUrlHost||h==gSave||h==gSaveMore||h==gEnvironment||h==gEnvironmentMenu))return 1;
@@ -3941,8 +4011,9 @@ HWND createResponseEditor(int id) {
     return editor;
 }
 void createControls() {
+    gSearch=child(L"EDIT",L"",ES_AUTOHSCROLL,IDC_SEARCH);SetWindowSubclass(gSearch,searchProc,5,0);
+    SendMessageW(gSearch,EM_SETCUEBANNER,FALSE,(LPARAM)L"搜索接口");
     gSearchFrame=child(L"STATIC",L"",SS_OWNERDRAW|SS_NOTIFY|WS_CLIPSIBLINGS,IDC_SEARCH_FRAME);SetWindowSubclass(gSearchFrame,searchFrameProc,15,0);
-    gSearch=child(L"EDIT",L"",ES_MULTILINE|ES_AUTOHSCROLL,IDC_SEARCH);SetWindowSubclass(gSearch,searchProc,5,0);
     gAddFolder=child(L"BUTTON",L"+",BS_OWNERDRAW,IDC_ADD_FOLDER);SetWindowSubclass(gAddFolder,addFolderProc,14,0);
     gSidebarDivider=child(L"STATIC",L"",SS_LEFT,IDC_SIDEBAR_DIVIDER);
     gTree=child(WC_TREEVIEWW,L"",TVS_SHOWSELALWAYS|TVS_FULLROWSELECT|TVS_TRACKSELECT|TVS_NOHSCROLL,IDC_TREE,0);TreeView_SetExtendedStyle(gTree,TVS_EX_DOUBLEBUFFER,TVS_EX_DOUBLEBUFFER);
@@ -4023,6 +4094,9 @@ int editorPanelHeight(int height) {
         preferred=180;
     return std::clamp(preferred,180,std::max(200,height-350));
 }
+int sidebarWidth(int preferred,int windowWidth) {
+    return std::clamp(preferred,180,std::clamp(windowWidth-660,180,420));
+}
 void layout(int width,int height,int previousPanelHeight) {
     width=dip(width);height=dip(height);
     const bool panelDrag=previousPanelHeight>=0;
@@ -4047,16 +4121,26 @@ void layout(int width,int height,int previousPanelHeight) {
         UINT flags=SWP_NOZORDER|SWP_NOACTIVATE;
         // A moving response surface must paint at its new origin. The request
         // editors only change height, so their already visible rows can stay.
-        if(control==gTree||(panelDrag&&control!=gKvList&&control!=gBody))flags|=SWP_NOCOPYBITS;
+        // Copying a narrower slice of the old frame loses the rounded right edge.
+        if(control==gTree||control==gSearchFrame||control==gUrlFrame||
+           (panelDrag&&control!=gKvList&&control!=gBody))flags|=SWP_NOCOPYBITS;
         // Round a shared edge only once so joined controls meet at fractional DPI.
         const int left=px(x);
         const bool joined=control==gSave||control==gEnvironment||control==gMethod;
         const int widthPx=joined?px(x+w)-left:px(w);
         if(deferred)deferred=DeferWindowPos(deferred,control,nullptr,left,px(y),widthPx,px(h),flags);
     };
-    int sidebar=std::clamp(gData.sidebarWidth,180,std::max(180,std::min(420,width-660)));int workspaceX=sidebar;int workspaceW=width-workspaceX;
+    RECT oldDivider{};GetClientRect(gSidebarDivider,&oldDivider);
+    int sidebar=sidebarWidth(gData.sidebarWidth,width);int workspaceX=sidebar;int workspaceW=width-workspaceX;
     int contentX=workspaceX+CONTENT_INSET;int contentW=workspaceW-CONTENT_INSET*2;
-    move(gSearchFrame,12,12,sidebar-64,32);move(gSearch,16,16,sidebar-72,24);move(gAddFolder,sidebar-44,12,32,32);move(gSidebarDivider,0,55,sidebar,1);move(gTree,8,64,sidebar-16,height-72);
+    const int addX=sidebar-CONTENT_INSET-TAB_ACTION_HEIGHT;
+    const int searchWidth=addX-8-CONTENT_INSET;
+    const int searchHeight=dip(fontTextHeight(gSearch,gUiFont)+1);
+    move(gSearchFrame,CONTENT_INSET,TAB_ACTION_TOP,searchWidth,TAB_ACTION_HEIGHT);
+    move(gSearch,CONTENT_INSET+28,TAB_ACTION_TOP+(TAB_ACTION_HEIGHT-searchHeight+1)/2,searchWidth-36,searchHeight);
+    move(gAddFolder,addX,TAB_ACTION_TOP,TAB_ACTION_HEIGHT,TAB_ACTION_HEIGHT);
+    move(gSidebarDivider,0,51,sidebar,1);
+    move(gTree,8,64,sidebar-16,height-72);
     move(gSearchEmpty,8,92,sidebar-16,24);move(gClearSearch,(sidebar-88)/2,122,88,30);
     constexpr int requestRowTop=REQUEST_BAR_TOP;constexpr int rowHeight=REQUEST_BAR_HEIGHT;constexpr int saveWidth=88;constexpr int saveMoreWidth=24;constexpr int sendWidth=96;
     // Workspace actions stay fixed while request tabs scroll inside their own viewport.
@@ -4119,11 +4203,18 @@ void layout(int width,int height,int previousPanelHeight) {
         RedrawWindow(gWindow,&swept,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_FRAME|RDW_ALLCHILDREN|RDW_UPDATENOW);
         return;
     }
+    // A narrower window can temporarily constrain the preferred sidebar width.
+    // Repaint the exposed background between the old and new boundaries.
+    if(!gResizeSidebar&&oldDivider.right!=px(sidebar)){
+        RECT strip{std::min<LONG>(oldDivider.right,px(sidebar)),0,
+                   std::max<LONG>(oldDivider.right,px(sidebar)),px(height)};
+        RedrawWindow(gWindow,&strip,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_NOCHILDREN);
+    }
     // Apply the narrower clip before the deferred tab measurements run, so a
     // resize cannot briefly paint or hit-test tabs over the fixed save action.
     positionRequestTabs();
     if(windowWidthShrank&&gSave)RedrawWindow(gSave,nullptr,nullptr,RDW_INVALIDATE|RDW_NOERASE|RDW_UPDATENOW);
-    layoutResponseFindControls();if(!gResizeSidebar)updateSearchFormatting();updateUrlFormatting();updateCodeEditorInsets(gBody);updateCodeEditorInsets(gResponseBody);
+    layoutResponseFindControls();updateUrlFormatting();updateCodeEditorInsets(gBody);updateCodeEditorInsets(gResponseBody);
     PostMessageW(gWindow,WM_UPDATE_TAB_OVERFLOW,0,0);
     if(gResizeSidebar){
         // Repaint the parent surface exposed by all right-side children moving.
@@ -4273,7 +4364,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     case WM_GETMINMAXINFO:{auto info=(MINMAXINFO*)l;info->ptMinTrackSize.x=px(980);info->ptMinTrackSize.y=px(640);return 0;}
     case WM_DPICHANGED:{
         commitCellEditor();gEntryHotRow=gEntryHotColumn=-1;
-        gDpi=HIWORD(w);recreateFonts();for(HWND control=GetWindow(h,GW_CHILD);control;control=GetWindow(control,GW_HWNDNEXT))applyFont(control);applyFont(gUrl,gCodeFont);applyFont(gBody,gCodeFont);applyFont(gResponseBody,gCodeFont);if(gCachedEditor)applyFont(gCachedEditor,gCodeFont);applyFont(gEmptyTitle,gTitleFont);for(HWND control:{gResponseFindEdit,gResponseFindPrev,gResponseFindNext,gResponseFindClose,gFindStatus})applyFont(control);updateSearchFormatting();TreeView_SetItemHeight(gTree,px(TREE_ROW_HEIGHT));
+        gDpi=HIWORD(w);recreateFonts();for(HWND control=GetWindow(h,GW_CHILD);control;control=GetWindow(control,GW_HWNDNEXT))applyFont(control);applyFont(gUrl,gCodeFont);applyFont(gBody,gCodeFont);applyFont(gResponseBody,gCodeFont);if(gCachedEditor)applyFont(gCachedEditor,gCodeFont);applyFont(gEmptyTitle,gTitleFont);for(HWND control:{gResponseFindEdit,gResponseFindPrev,gResponseFindNext,gResponseFindClose,gFindStatus})applyFont(control);TreeView_SetItemHeight(gTree,px(TREE_ROW_HEIGHT));
         updateEntryMetrics();SendMessageW(gBodyType,CB_SETITEMHEIGHT,(WPARAM)-1,px(BODY_TYPE_HEIGHT));SendMessageW(gBodyType,CB_SETITEMHEIGHT,0,px(COMBO_ROW_HEIGHT));
         sizeMethodDropdown();
         SendMessageW(gRequestTabs,TCM_SETITEMSIZE,0,MAKELPARAM(0,px(REQUEST_TAB_HEIGHT-4)));
@@ -4284,7 +4375,11 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         SendMessageW(gResponseTabs,TCM_SETITEMSIZE,0,MAKELPARAM(px(SECTION_TAB_WIDTH),px(SECTION_TAB_HEIGHT)));
         auto suggested=(RECT*)l;SetWindowPos(h,nullptr,suggested->left,suggested->top,suggested->right-suggested->left,suggested->bottom-suggested->top,SWP_NOZORDER|SWP_NOACTIVATE);return 0;
     }
-    case WM_ERASEBKGND:{RECT client{};GetClientRect(h,&client);FillRect((HDC)w,&client,gWhiteBrush);RECT sidebar=client;sidebar.right=px(std::clamp(gData.sidebarWidth,180,420));FillRect((HDC)w,&sidebar,gSidebarBrush);return 1;}
+    case WM_ERASEBKGND:{
+        RECT client{};GetClientRect(h,&client);FillRect((HDC)w,&client,gWhiteBrush);
+        client.right=px(sidebarWidth(gData.sidebarWidth,dip(client.right)));
+        FillRect((HDC)w,&client,gSidebarBrush);return 1;
+    }
     case WM_CTLCOLOREDIT:
         if(gCellEditor&&((HWND)l==gCellEditor||IsChild(gCellEditor,(HWND)l))){
             HDC dc=(HDC)w;COLORREF color=gEditColumn==4?COLOR_SECONDARY:(gEditColumn==3?COLOR_TYPE_TEXT:COLOR_PRIMARY);
@@ -4428,9 +4523,9 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         if(header->idFrom==IDC_TREE&&header->code==NM_CLICK){
             POINT point{};GetCursorPos(&point);ScreenToClient(gTree,&point);TVHITTESTINFO hit{};hit.pt=point;TreeView_HitTest(gTree,&hit);
             if(hit.hItem){TVITEMW item{};item.hItem=hit.hItem;item.mask=TVIF_PARAM;TreeView_GetItem(gTree,&item);auto ref=(NodeRef*)item.lParam;
-                int contentLeft=treeItemContentLeft(hit.hItem);bool onExpander=TreeView_GetChild(gTree,hit.hItem)!=nullptr&&point.x>=contentLeft-px(18)&&point.x<contentLeft;
-                if(ref&&onExpander)TreeView_Expand(gTree,hit.hItem,TVE_TOGGLE);
-                else if(ref&&ref->kind==NodeRef::Kind::Folder)TreeView_Expand(gTree,hit.hItem,TVE_TOGGLE);
+                if(ref&&(ref->kind==NodeRef::Kind::Folder||
+                         (ref->kind==NodeRef::Kind::Request&&hitRequestChevron(hit.hItem,point.x))))
+                    TreeView_Expand(gTree,hit.hItem,TVE_TOGGLE);
                 else if(ref&&ref->kind==NodeRef::Kind::Request)openRequest((ApiRequest*)ref->value);
                 else if(ref&&ref->kind==NodeRef::Kind::Case)openRequest(ref->ownerRequest,(ApiRequestCase*)ref->value);
             }return 0;
@@ -4446,7 +4541,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     }
     case WM_EDIT_ENTRY_CELL:{auto tab=selectedTab();string bodyType=tab?(tab->caseSnapshot?tab->caseSnapshot->bodyType:tab->request->bodyType):string();bool listPage=tab&&(gEditorPage<2||(gEditorPage==2&&(bodyType=="Form URL Encoded"||bodyType=="Multipart Form Data")));int row=(int)w,column=(int)l;if(listPage&&IsWindowVisible(gKvList)&&row>=0&&row<ListView_GetItemCount(gKvList)&&column>=1&&column<=4)editListCell(row,column);return 0;}
     case WM_MOUSEMOVE:
-        if(gResizeSidebar){RECT client{};GetClientRect(h,&client);gData.sidebarWidth=std::clamp(dip((int)(short)LOWORD(l)),180,std::max(180,std::min(420,dip((int)client.right)-660)));layout((int)client.right,(int)client.bottom);SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return 0;}
+        if(gResizeSidebar){RECT client{};GetClientRect(h,&client);gData.sidebarWidth=sidebarWidth(dip((short)LOWORD(l)),dip(client.right));layout((int)client.right,(int)client.bottom);SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return 0;}
         if(gResizePanels){
             RECT client{};GetClientRect(h,&client);int height=dip(client.bottom);
             int previous=editorPanelHeight(height);
@@ -4461,7 +4556,7 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             if(hit.hItem!=gDragHover){TreeView_SelectDropTarget(gTree,hit.hItem);gDragHover=hit.hItem;}SetCursor(LoadCursorW(nullptr,gDragTarget&&gDragTarget!=findFolderForRequest(gDragRequest)?IDC_SIZEALL:IDC_NO));return 0;
         }break;
     case WM_LBUTTONUP:
-        if(gResizeSidebar||gResizePanels){RECT client{};GetClientRect(h,&client);if(gResizeSidebar)gData.sidebarWidth=std::clamp(dip((int)(short)LOWORD(l)),180,std::max(180,std::min(420,dip((int)client.right)-660)));if(gResizePanels){int editorTop=REQUEST_EDITOR_TOP;gData.requestPanelHeightManual=true;gData.requestPanelHeight=std::clamp(dip((int)(short)HIWORD(l))-editorTop,180,std::max(200,dip((int)client.bottom)-350));}gResizeSidebar=gResizePanels=false;ReleaseCapture();layout((int)client.right,(int)client.bottom);RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);setSaveStatus(L"未保存");SetCursor(LoadCursorW(nullptr,IDC_ARROW));return 0;}
+        if(gResizeSidebar||gResizePanels){RECT client{};GetClientRect(h,&client);if(gResizeSidebar)gData.sidebarWidth=sidebarWidth(dip((short)LOWORD(l)),dip(client.right));if(gResizePanels){int editorTop=REQUEST_EDITOR_TOP;gData.requestPanelHeightManual=true;gData.requestPanelHeight=std::clamp(dip((int)(short)HIWORD(l))-editorTop,180,std::max(200,dip((int)client.bottom)-350));}gResizeSidebar=gResizePanels=false;ReleaseCapture();layout((int)client.right,(int)client.bottom);RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN|RDW_UPDATENOW);setSaveStatus(L"未保存");SetCursor(LoadCursorW(nullptr,IDC_ARROW));return 0;}
         if(gDragRequest){auto request=gDragRequest;auto target=gDragTarget;endTreeDrag();if(target)moveRequestDirect(request,target);return 0;}break;
     case WM_CAPTURECHANGED:
         if(gDragRequest)endTreeDrag();
@@ -4469,16 +4564,18 @@ LRESULT CALLBACK windowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     case WM_LBUTTONDOWN: {
         if (!workspaceReady()) return 0;
         POINT point{dip((short)LOWORD(l)),dip((short)HIWORD(l))};RECT client{};GetClientRect(h,&client);client.right=dip(client.right);client.bottom=dip(client.bottom);
-        if(std::abs(point.x-gData.sidebarWidth)<=5){gResizeSidebar=true;SetCapture(h);SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return 0;}
+        const int sidebar=sidebarWidth(gData.sidebarWidth,client.right);
+        if(std::abs(point.x-sidebar)<=5){gResizeSidebar=true;SetCapture(h);SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return 0;}
         int splitterY=REQUEST_EDITOR_TOP+editorPanelHeight((int)client.bottom);
-        if(point.x>gData.sidebarWidth&&std::abs(point.y-splitterY)<=5){gResizePanels=true;SetCapture(h);SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return 0;}
+        if(point.x>sidebar&&std::abs(point.y-splitterY)<=5){gResizePanels=true;SetCapture(h);SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return 0;}
         break;
     }
     case WM_SETCURSOR: {
         POINT point{};GetCursorPos(&point);ScreenToClient(h,&point);point.x=dip(point.x);point.y=dip(point.y);RECT client{};GetClientRect(h,&client);client.right=dip(client.right);client.bottom=dip(client.bottom);
-        if(std::abs(point.x-gData.sidebarWidth)<=5){SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;}
+        const int sidebar=sidebarWidth(gData.sidebarWidth,client.right);
+        if(std::abs(point.x-sidebar)<=5){SetCursor(LoadCursorW(nullptr,IDC_SIZEWE));return TRUE;}
         int splitterY=REQUEST_EDITOR_TOP+editorPanelHeight((int)client.bottom);
-        if(point.x>gData.sidebarWidth&&std::abs(point.y-splitterY)<=5){SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return TRUE;}
+        if(point.x>sidebar&&std::abs(point.y-splitterY)<=5){SetCursor(LoadCursorW(nullptr,IDC_SIZENS));return TRUE;}
         break;
     }
     case WM_KEYDOWN:
