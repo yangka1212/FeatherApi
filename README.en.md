@@ -18,14 +18,35 @@
 
 ## FeatherApi vs Postman
 
-Both Windows desktop apps let you send requests without signing in. With FeatherApi, you can also **organize endpoints, save cases and switch hosts** without an account.
+We launched each app five times on the same Windows 11 x64 PC, signed out with one blank GET request. Comparing warm-start medians, FeatherApi showed the **Send button about 2 seconds sooner** and used **about 95% less memory at idle**.
 
-| Task | FeatherApi | Postman |
+| Metric | FeatherApi 3.5.10 | Postman 12.42.3 |
 | --- | --- | --- |
-| Start | **Run a single EXE** | Run the [Windows installer](https://learning.postman.com/docs/getting-started/installation/install-app/) |
-| Reuse | **Save cases in local folders.** Each case can include its response. | Browse [local history](https://learning.postman.com/docs/getting-started/basics/using-api-client/). Sign in to save requests to collections. |
-| Hosts | **Switch hosts** and keep the path and query. | Sign in to manage host variables in a workspace. |
-| Focus | Portable HTTP debugging with local storage | Multiple protocols, scripted tests and [team sync](https://learning.postman.com/docs/collaborating-in-postman/using-workspaces/overview) |
+| File size | **1.32 MiB** EXE | 210.71 MiB installer |
+| Window visible | **102 ms** | 671 ms |
+| Send visible | **365 ms** | 2,408 ms |
+| Idle memory | **18.8 MiB** | 403.3 MiB |
+| Process count | **1** | 5 |
+| Editor tabs | **3** | 7 |
+| Tap to zoom | [<img src="docs/images/featherapi-3.5.10-get.png" width="320" alt="FeatherApi with a blank GET request and the local folder tree">](docs/images/featherapi-3.5.10-get.png) | [<img src="docs/images/postman-12.42.3-get.png" width="320" alt="Postman lightweight API Client with a blank GET request and the history sidebar">](docs/images/postman-12.42.3-get.png) |
+
+FeatherApi groups request options under **Params, Headers and Body**. Browse endpoints and cases in one tree and switch hosts without signing in. The [Postman lightweight API Client](https://learning.postman.com/docs/getting-started/basics/using-api-client/) adds Authorization, Pre-request Script, Tests and Settings. Sign in to a workspace to use collections and environments.
+
+<details>
+<summary><strong>Test method and all five runs</strong></summary>
+
+- **Downloads.** The [FeatherApi EXE](https://github.com/yangka1212/FeatherApi/releases/tag/v3.5.10) was 1,379,840 bytes, about 1/160 the size of the [official Postman installer](https://dl.pstmn.io/download/version/12.42.3/windows_64) (220,949,984 bytes). The installer matched the [WinGet checksum](https://github.com/microsoft/winget-pkgs/blob/master/manifests/p/Postman/Postman/12.42.3/Postman.Postman.installer.yaml). We launched Postman directly from the extracted app files, which totaled 556.45 MiB.
+- **Setup.** Windows 11 x64 on an Intel Core i5-13600KF. After first-run setup we alternated apps, exiting between runs and keeping the OS cache warm. Times and memory figures above are medians. Results vary with hardware and workspace contents.
+- **Launch.** Both launch timers started just before process creation. We recorded when the main window first became visible and when a window capture first showed the blue Send button. Timings include detection overhead. We sent no requests and did not measure API latency.
+- **Memory.** Ten seconds after Send appeared, we summed the [private working sets](https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2) of all processes with the same executable name as the app from that run, excluding shared pages and third-party input tools.
+
+| In run order | FeatherApi | Postman |
+| --- | --- | --- |
+| Window (ms) | 105.1, 102.4, 102.3, 102.0, 102.1 | 684.9, 651.6, 674.3, 670.6, 669.1 |
+| Send (ms) | 1106.7, 372.7, 335.1, 364.7, 337.8 | 2433.1, 2323.4, 2514.6, 2408.1, 2404.7 |
+| Idle (MiB) | 19.5, 18.7, 18.8, 18.8, 18.9 | 415.5, 400.5, 403.3, 406.0, 401.8 |
+
+</details>
 
 ## One endpoint, two cases
 
