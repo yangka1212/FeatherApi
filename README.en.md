@@ -20,24 +20,7 @@
 
 Windows 11 x64 · i5-13600KF · Blank GET, signed out · Median of 5 warm starts · 10 s idle
 
-![FeatherApi 3.5.10 vs Postman 12.42.3. Download 1.32 vs 210.71 MiB, idle memory 18.8 vs 403.3 MiB, window visible after 102 vs 671 ms, Send visible after 365 vs 2408 ms, 1 vs 5 processes, 3 vs 7 editor tabs](docs/images/benchmark-en.svg)
-
-## One endpoint, two cases
-
-The [order lookup example](docs/images/featherapi-overview-en.png) shows two cases for the same endpoint. Open the failed case to see exactly which parameters produced the error. The app's controls are in Chinese.
-
-1. **Send a request.** Run `FeatherApi.exe`, create a request and select `GET`. Press <kbd>Ctrl</kbd> + <kbd>L</kbd> to focus the address bar, enter your own endpoint URL and press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to send.
-2. **Keep a successful response.** In the example, `id=1042` returns a paid order. Open the dropdown next to **Save** (保存), select **Save as case** (另存为用例) and name it `200 · Paid`.
-3. **Reproduce a failure.** In the same tab, change `id` to an order number that doesn't exist, send again and save it as `404 · Not found`. Open either case in the sidebar to inspect its saved response or resend it against another host.
-
-If you edit a parameter value after sending, FeatherApi warns you that saving a new case will keep only the request. Send it again to capture a matching response.
-
-## Everyday debugging
-
-- **Import endpoints.** Right-click a folder, choose **Import OpenAPI/Swagger** (导入 OpenAPI/Swagger) and paste the URL of an OpenAPI 3 or Swagger 2 JSON document. FeatherApi generates folders, parameters and example requests.
-- **Edit requests.** The URL and Params table stay in sync. Toggle individual parameters and headers. Use `GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` or `OPTIONS` with JSON, raw text, URL-encoded forms or multipart file uploads.
-- **Inspect responses.** Check status, timing and headers. Switch between raw and formatted views or press <kbd>Ctrl</kbd> + <kbd>F</kbd> to find a field. The JSON editor can validate, format and minify input.
-- **Keep other tabs as drafts.** <kbd>Ctrl</kbd> + <kbd>S</kbd> saves the current request or case and pending folder changes. <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> saves everything.
+![FeatherApi 3.5.10 vs Postman 12.42.3. Download 1.32 vs 210.71 MiB, idle memory 18.8 vs 403.3 MiB, window visible after 102 vs 671 ms, Send visible after 365 vs 2408 ms](docs/images/benchmark-core-en.svg)
 
 ## Downloads and development
 

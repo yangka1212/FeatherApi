@@ -20,24 +20,7 @@
 
 Windows 11 x64 · i5-13600KF · 免登录空白 GET · 5 次热启动中位数 · 空闲 10 秒
 
-![FeatherApi 3.5.10 与 Postman 12.42.3 对比，下载 1.32 与 210.71 MiB，空闲内存 18.8 与 403.3 MiB，窗口出现 102 与 671 ms，发送按钮可见 365 与 2408 ms，进程 1 与 5 个，编辑页签 3 与 7 个](docs/images/benchmark-zh.svg)
-
-## 一个接口，两个用例
-
-[「查询订单」示例](docs/images/featherapi-overview.png)里存了两个用例。下次排查订单为何查不到，点开 `404 · 订单不存在` 就能看到当时的参数和响应。
-
-1. **发送请求。** 运行 `FeatherApi.exe`，新建 `GET` 接口。按 <kbd>Ctrl</kbd> + <kbd>L</kbd> 定位到地址栏，填入自己的接口地址，按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 发送。
-2. **保留成功响应。** 示例中 `id=1042` 返回已支付订单。打开「保存」旁的下拉菜单，选择「另存为用例」，命名为 `200 · 已支付`。
-3. **复现异常。** 在同一接口标签里，把 `id` 改成不存在的编号，重新发送，再另存为 `404 · 订单不存在`。以后也可以切到测试环境重发这两条请求。
-
-如果改了参数值却还没重新发送，FeatherApi 会提示只保存请求，避免把旧响应配给新参数。
-
-## 日常调试
-
-- **导入接口**　右键目录，选择「导入 OpenAPI/Swagger」，粘贴 OpenAPI 3 或 Swagger 2 的 JSON 文档地址，自动生成目录、参数和请求示例。
-- **编辑请求**　URL 和 Params 双向同步，参数和请求头可逐项开关。支持 `GET`、`POST`、`PUT`、`PATCH`、`DELETE`、`HEAD`、`OPTIONS`，可发送 JSON、Raw、URL 编码表单或通过 Multipart 上传文件。
-- **检查响应**　查看状态码、耗时和响应头，在原文与格式化视图之间切换。按 <kbd>Ctrl</kbd> + <kbd>F</kbd> 查找字段。内置 JSON 校验、格式化和压缩。
-- **保留草稿**　<kbd>Ctrl</kbd> + <kbd>S</kbd> 保存当前接口或用例及目录变更，其他标签保留草稿。<kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>S</kbd> 保存全部。
+![FeatherApi 3.5.10 与 Postman 12.42.3 对比，下载 1.32 与 210.71 MiB，空闲内存 18.8 与 403.3 MiB，窗口出现 102 与 671 ms，发送按钮可见 365 与 2408 ms](docs/images/benchmark-core-zh.svg)
 
 ## 下载与开发
 
