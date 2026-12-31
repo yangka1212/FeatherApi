@@ -53,8 +53,9 @@ draft release, with a link to this policy in its notes.
 
 FeatherApi does not collect analytics, telemetry, or crash reports. It does not
 require an account or automatically synchronize workspaces to a cloud service.
-Requests and workspace data are saved locally at
-`%LOCALAPPDATA%\FeatherApi-Win32\data.json`.
+By default, requests and saved cases are stored locally in
+`%LOCALAPPDATA%\FeatherApi-Win32\data.db`. Environment settings are stored in
+`environments.json` in the same folder.
 
 Network connections are made when the user sends an HTTP request or imports an
 OpenAPI/Swagger document from a URL. The selected endpoint receives the request
